@@ -250,7 +250,7 @@ impl App {
                 self.refresh_servers();
                 self.say("Refreshing fleet…");
             }
-            KeyCode::Char('F') => self.dispatch(Action::Open),
+            KeyCode::Char('F') | KeyCode::Char('/') => self.dispatch(Action::Open),
             KeyCode::Esc if self.active.is_some() => {
                 self.focus = Focus::Editor;
             }
@@ -322,7 +322,7 @@ impl App {
             KeyCode::Char('[') => self.nudge_sidebar(-2),
             KeyCode::Char(']') => self.nudge_sidebar(2),
             KeyCode::Char('S') => self.dispatch(Action::TreeToggleSort),
-            KeyCode::Char('F') => self.dispatch(Action::Open),
+            KeyCode::Char('F') | KeyCode::Char('/') => self.dispatch(Action::Open),
             KeyCode::Esc => {
                 if self.preview.is_some() {
                     self.preview_close();
@@ -508,6 +508,7 @@ impl App {
                     self.open_file_picker();
                 }
             }
+            KeyCode::Char('/') | KeyCode::Char('F') => self.dispatch(Action::Open),
             KeyCode::Tab | KeyCode::Esc if self.sidebar_visible => {
                 self.focus = Focus::Tree;
             }
