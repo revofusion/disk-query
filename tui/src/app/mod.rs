@@ -42,6 +42,7 @@ pub use state::{App, AppPaths};
 
 use crate::types::{AppEvent, CursorStyle, EntryMode, HitMap, Target};
 use crate::ui;
+use crate::ui::term_caps::{ColorCapability, detect_color_capability, quantize_color};
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -57,25 +58,14 @@ fn should_enable_kitty_keyboard() -> bool {
     if std::env::var_os("DQ_TUI_NO_KITTY").is_some() {
         return false;
     }
-    if let Ok(term) = std::env::var("TERM") {
-        let t = term.to_ascii_lowercase();
-        if t == "dumb" || t == "linux" {
-            return false;
-        }
-        if t.contains("kitty")
-            || t.contains("ghostty")
-            || t.contains("wezterm")
-            || t.contains("foot")
-            || t.contains("alacritty")
-        {
-            return true;
-        }
-    }
-    if std::env::var_os("KITTY_WINDOW_ID").is_some() || std::env::var_os("HC_TERMINAL_ID").is_some() {
-        return true;
+    if std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some() {
+        return false;
     }
     if let Ok(prog) = std::env::var("TERM_PROGRAM") {
         let p = prog.to_ascii_lowercase();
+        if p == "apple_terminal" {
+            return false;
+        }
         if p.contains("herdr")
             || p.contains("ghostty")
             || p.contains("wezterm")
@@ -86,15 +76,34 @@ fn should_enable_kitty_keyboard() -> bool {
             return true;
         }
     }
-    if let Ok(bundle) = std::env::var("__CFBundleIdentifier") {
-        let b = bundle.to_ascii_lowercase();
-        if b.contains("herdr") || b.contains("ghostty") {
+    if let Ok(term) = std::env::var("TERM") {
+        let t = term.to_ascii_lowercase();
+        if t == "dumb" || t == "linux" {
+            return false;
+        }
+        if t.contains("kitty")
+            || t.contains("ghostty")
+            || t.contains("wezterm")
+            || t.contains("foot")
+            || t.contains("alacritty")
+            || t.contains("rio")
+        {
             return true;
         }
     }
-    if let Ok(ct) = std::env::var("COLORTERM") {
-        let c = ct.to_ascii_lowercase();
-        if c == "truecolor" || c == "24bit" {
+    if std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("HC_TERMINAL_ID").is_some()
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+    {
+        return true;
+    }
+    if let Ok(bundle) = std::env::var("__CFBundleIdentifier") {
+        let b = bundle.to_ascii_lowercase();
+        if b == "com.apple.terminal" {
+            return false;
+        }
+        if b.contains("herdr") || b.contains("ghostty") || b.contains("wezterm") || b.contains("kitty") {
             return true;
         }
     }
@@ -330,7 +339,8 @@ fn push_ul_color(buf: &mut Vec<u8>, color: Color, first: &mut bool) {
     }
 }
 
-/// Emit one combined `ESC [ ... m` sequence for all changed SGR attributes.
+/// Emit one combined `ESC [ ... m` sequence for all changed SGR attributes,
+/// downgrading `Color::Rgb` to ANSI-256 / ANSI-16 when the terminal lacks TrueColor.
 #[inline]
 fn emit_sgr_diff(
     buf: &mut Vec<u8>,
@@ -339,10 +349,20 @@ fn emit_sgr_diff(
     last_ul: &mut Color,
     last_mod: &mut Modifier,
     cell: &Cell,
+    color_cap: ColorCapability,
 ) {
-    let fg_chg = cell.fg != *last_fg;
-    let bg_chg = cell.bg != *last_bg;
-    let ul_chg = cell.underline_color != *last_ul;
+    let fg = quantize_color(cell.fg, color_cap);
+    let bg = quantize_color(cell.bg, color_cap);
+    // SGR 58/59 (colored underlines) are not supported on macOS Terminal.app and older
+    // 256/16-color terminals, where `58;2;...` can corrupt SGR state.
+    let ul = if color_cap == ColorCapability::TrueColor {
+        cell.underline_color
+    } else {
+        Color::Reset
+    };
+    let fg_chg = fg != *last_fg;
+    let bg_chg = bg != *last_bg;
+    let ul_chg = ul != *last_ul;
     let mod_chg = cell.modifier != *last_mod;
     if !(fg_chg || bg_chg || ul_chg || mod_chg) {
         return;
@@ -424,23 +444,23 @@ fn emit_sgr_diff(
     }
 
     if fg_chg {
-        push_fg_color(buf, cell.fg, &mut first);
-        *last_fg = cell.fg;
+        push_fg_color(buf, fg, &mut first);
+        *last_fg = fg;
     }
     if bg_chg {
-        push_bg_color(buf, cell.bg, &mut first);
-        *last_bg = cell.bg;
+        push_bg_color(buf, bg, &mut first);
+        *last_bg = bg;
     }
     if ul_chg {
-        push_ul_color(buf, cell.underline_color, &mut first);
-        *last_ul = cell.underline_color;
+        push_ul_color(buf, ul, &mut first);
+        *last_ul = ul;
     }
 
     buf.push(b'm');
 }
 
 /// Emit compact ANSI diff for `content` into `buf` (zero heap allocations once `buf` is sized).
-pub(crate) fn write_compact_cells<'a, I>(buf: &mut Vec<u8>, content: I)
+pub(crate) fn write_compact_cells_with_cap<'a, I>(buf: &mut Vec<u8>, content: I, color_cap: ColorCapability)
 where
     I: Iterator<Item = (u16, u16, &'a Cell)>,
 {
@@ -464,7 +484,7 @@ where
             buf.push(b'H');
         }
 
-        emit_sgr_diff(buf, &mut last_fg, &mut last_bg, &mut last_ul, &mut last_mod, cell);
+        emit_sgr_diff(buf, &mut last_fg, &mut last_bg, &mut last_ul, &mut last_mod, cell, color_cap);
 
         let sym = cell.symbol();
         buf.extend_from_slice(sym.as_bytes());
@@ -486,12 +506,21 @@ where
     }
 }
 
+#[cfg(test)]
+pub(crate) fn write_compact_cells<'a, I>(buf: &mut Vec<u8>, content: I)
+where
+    I: Iterator<Item = (u16, u16, &'a Cell)>,
+{
+    write_compact_cells_with_cap(buf, content, ColorCapability::TrueColor);
+}
+
 /// Zero-alloc compact ANSI backend writing into a reusable 128 KiB buffer,
 /// wrapped in Synchronized Output (`CSI ? 2026 h/l`) and flushed in ONE `write_all` per frame.
 struct FullscreenBackend {
     out: io::Stdout,
     buf: Vec<u8>,
     in_sync: bool,
+    color_cap: ColorCapability,
 }
 
 impl FullscreenBackend {
@@ -500,6 +529,7 @@ impl FullscreenBackend {
             out: io::stdout(),
             buf: Vec::with_capacity(128 * 1024),
             in_sync: false,
+            color_cap: detect_color_capability(),
         }
     }
 
@@ -551,7 +581,7 @@ impl Backend for FullscreenBackend {
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        write_compact_cells(&mut self.buf, content);
+        write_compact_cells_with_cap(&mut self.buf, content, self.color_cap);
         Ok(())
     }
 
@@ -969,5 +999,23 @@ mod tests {
         assert!(s.contains("\x1b[1;38;2;10;20;30;48;2;1;2;3ma"), "expected combined SGR: {s:?}");
         // Adjacent identical cell 'b' emits zero SGR; 'c' only turns off bold (\x1b[22m).
         assert!(s.contains("ab\x1b[22mc"), "expected minimal SGR diff: {s:?}");
+    }
+
+    #[test]
+    fn ansi256_downgrades_rgb_and_omits_truecolor_and_underline_color() {
+        let mut c0 = Cell::new("x");
+        c0.set_style(
+            Style::default()
+                .fg(Color::Rgb(0xe6, 0xed, 0xf3))
+                .bg(Color::Rgb(0x01, 0x04, 0x09))
+                .underline_color(Color::Rgb(0x58, 0xa6, 0xff)),
+        );
+        let mut buf = Vec::new();
+        write_compact_cells_with_cap(&mut buf, [(0u16, 0u16, &c0)].into_iter(), ColorCapability::Ansi256);
+        let s = String::from_utf8(buf).unwrap();
+
+        assert!(!s.contains(";2;"), "must never emit 24-bit TrueColor in Ansi256 mode: {s:?}");
+        assert!(!s.contains("58;"), "must never emit underline color in Ansi256 mode: {s:?}");
+        assert!(s.contains("38;5;255;48;5;232mx"), "expected xterm-256 quantized colors: {s:?}");
     }
 }

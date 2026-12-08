@@ -824,20 +824,17 @@ fn free_scroll_sidebar_rect_wheel_and_nerd_icons_default() {
     }
 
     let mut app = make_app(&proj, &cfg, EntryMode::Folder, None);
-    // 1. Default icon theme is "nerd" (VS Code Nerd Font) and show_sizes is false.
-    assert_eq!(app.config().icon_theme, "nerd");
+    // 1. Default icon theme is "auto" (resolves to "nerd" or "unicode" based on terminal) and show_sizes is false.
+    assert_eq!(app.config().icon_theme, "auto");
     assert!(!app.config().show_sizes);
     let st = app.render_state();
-    assert_eq!(st.theme.icons.as_ref().map(|i| i.id.as_str()), Some("nerd"));
-    // Settings page shows the nerd icon theme label (not raw fallback).
+    let expected_icon_id = if dq_tui::ui::term_caps::detect_nerd_font_support() { "nerd" } else { "unicode" };
+    assert_eq!(st.theme.icons.as_ref().map(|i| i.id.as_str()), Some(expected_icon_id));
+    // Settings page shows the Auto icon theme label (not raw fallback).
     app.dispatch(Action::Settings);
     if let EditorSlot::Page(PageState::Settings(sp)) = app.render_state().slot {
         let icon_row = sp.rows.iter().find(|r| r.key == "iconTheme").expect("iconTheme row");
-        assert!(
-            icon_row.value.to_lowercase().contains("nerd") || icon_row.value.contains("VS Code"),
-            "unexpected iconTheme label: {}",
-            icon_row.value
-        );
+        assert_eq!(icon_row.value, "Auto", "unexpected iconTheme label: {}", icon_row.value);
     } else {
         panic!("expected Settings page");
     }

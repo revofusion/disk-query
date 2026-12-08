@@ -359,7 +359,7 @@ impl Default for Config {
             theme_light: "light".into(),
             theme_dark: "dark".into(),
             transparent: false,
-            icon_theme: "nerd".into(),
+            icon_theme: AUTO_ICONS.into(),
             icon_theme_sync: false,
             icon_theme_light: "none".into(),
             icon_theme_dark: "none".into(),
@@ -640,6 +640,7 @@ pub struct IconTheme {
     pub folders_open: BTreeMap<String, IconEntry>,
 }
 
+pub const AUTO_ICONS: &str = "auto";
 pub const NO_ICONS: &str = "none";
 
 /// A theme as resolved for drawing: colours with transparency applied, the syntax map,

@@ -310,8 +310,21 @@ impl App {
             .or_else(|| self.themes.first())
             .cloned()
             .unwrap_or_else(ui::theme::github_dark);
-        let icon_id = self.wanted_icons();
-        let icons = if icon_id == NO_ICONS { None } else { self.icon_themes.iter().find(|t| t.id == icon_id).cloned() };
+        let raw_icon_id = self.wanted_icons();
+        let icon_id = if self.icon_preview.is_some() {
+            if raw_icon_id == crate::types::AUTO_ICONS {
+                ui::term_caps::resolve_icon_theme_id(&raw_icon_id)
+            } else {
+                raw_icon_id
+            }
+        } else {
+            ui::term_caps::resolve_icon_theme_id(&raw_icon_id)
+        };
+        let icons = if icon_id == NO_ICONS {
+            None
+        } else {
+            self.icon_themes.iter().find(|t| t.id == icon_id).cloned()
+        };
         self.theme = Arc::new(ui::theme::resolve(&theme, self.config.transparent, icons));
     }
 
@@ -320,6 +333,9 @@ impl App {
     }
 
     pub(crate) fn icon_label(&self, id: &str) -> String {
+        if id == crate::types::AUTO_ICONS {
+            return "Auto".into();
+        }
         if id == NO_ICONS {
             return "None".into();
         }

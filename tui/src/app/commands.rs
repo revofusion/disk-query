@@ -3,7 +3,7 @@
 use crate::app::keymap::Keymap;
 use crate::app::keys::Overrides;
 use crate::core::keybindings::alt_label;
-use crate::types::{Action, CommandAction, CommandItem, IconTheme, Theme, NO_ICONS};
+use crate::types::{Action, CommandAction, CommandItem, IconTheme, Theme, AUTO_ICONS, NO_ICONS};
 
 fn alt(s: &str) -> String {
     s.replace("{ALT}", alt_label())
@@ -54,12 +54,20 @@ pub fn build_commands(
         });
     }
 
-    let mut icon_items = vec![CommandItem {
-        label: "None".into(),
-        hint: None,
-        checked: active_icon_theme == NO_ICONS,
-        action: CommandAction::SetIconTheme(NO_ICONS.into()),
-    }];
+    let mut icon_items = vec![
+        CommandItem {
+            label: "Auto (detect Nerd Font)".into(),
+            hint: None,
+            checked: active_icon_theme == AUTO_ICONS,
+            action: CommandAction::SetIconTheme(AUTO_ICONS.into()),
+        },
+        CommandItem {
+            label: "None".into(),
+            hint: None,
+            checked: active_icon_theme == NO_ICONS,
+            action: CommandAction::SetIconTheme(NO_ICONS.into()),
+        },
+    ];
     for icon in icon_themes {
         let label = if icon.patched_font {
             format!("{} — needs a patched font", icon.name)

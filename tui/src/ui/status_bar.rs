@@ -72,7 +72,7 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, state: &StatusBarState, cx: &
     let search_text = if cx.t.icons.as_ref().is_some_and(|i| i.patched_font) {
         " \u{f002} Search "
     } else {
-        " ⌕ Search "
+        " / Search "
     };
     let search_w = width(search_text);
 

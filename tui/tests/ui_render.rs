@@ -1000,8 +1000,8 @@ fn servers_panel_file_tree_sizes_sort_and_remote_chrome() {
                 assert_eq!(hits.hit(shx, shy).map(|r| &r.target), Some(&HitTarget::ServerRow(6)));
             }
 
-            // Bottom-right clickable `Search` button (unicode glyph when no patched font).
-            let (srx, sry) = find(&buf, "⌕ Search").unwrap();
+            // Bottom-right clickable `Search` button (universal ASCII when no patched font).
+            let (srx, sry) = find(&buf, "/ Search").unwrap();
             assert_eq!(sry, h - 1);
             assert_eq!(hits.hit(srx, sry).map(|r| &r.target), Some(&HitTarget::StatusSearch));
 

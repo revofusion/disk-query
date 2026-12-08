@@ -9,6 +9,7 @@
 //! `fn render(buf: &mut Buffer, area: Rect, state: &X, cx: &mut draw::Cx)`.
 
 pub mod icons;
+pub mod term_caps;
 pub mod text;
 pub mod theme;
 

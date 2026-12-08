@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use super::keymap::BINDABLE;
 use crate::types::{
     Config, ConfigScope, PartialConfig, SettingKind, SettingRow, SidebarWidth,
-    DEFAULT_EXTENSION_REGISTRY, NO_ICONS, SIDEBAR_AUTO_MIN, SIDEBAR_MAX, SIDEBAR_MIN,
+    AUTO_ICONS, DEFAULT_EXTENSION_REGISTRY, NO_ICONS, SIDEBAR_AUTO_MIN, SIDEBAR_MAX, SIDEBAR_MIN,
 };
 
 pub(crate) struct SettingsCtx<'a> {
@@ -122,7 +122,10 @@ fn theme_list(ctx: &SettingsCtx) -> Vec<(String, String)> {
 }
 
 fn icon_list(ctx: &SettingsCtx) -> Vec<(String, String)> {
-    let mut list = Vec::with_capacity(ctx.icon_themes.len() + 1);
+    let mut list = Vec::with_capacity(ctx.icon_themes.len() + 2);
+    if !ctx.icon_themes.iter().any(|(id, _)| id == AUTO_ICONS) {
+        list.push((AUTO_ICONS.to_string(), "Auto".to_string()));
+    }
     if !ctx.icon_themes.iter().any(|(id, _)| id == NO_ICONS) {
         list.push((NO_ICONS.to_string(), "none".to_string()));
     }
@@ -143,7 +146,9 @@ fn icon_label(id: &str, ctx: &SettingsCtx) -> String {
         .find(|(t, _)| t == id)
         .map_or_else(
             || {
-                if id == NO_ICONS {
+                if id == AUTO_ICONS {
+                    "Auto".to_string()
+                } else if id == NO_ICONS {
                     "none".to_string()
                 } else {
                     id.to_string()
@@ -963,7 +968,7 @@ mod tests {
         assert_eq!(row(&rs, "theme").value, "Dark");
         assert_eq!(row(&rs, "themeSync").value, "on");
         assert_eq!(row(&rs, "transparent").value, "off");
-        assert_eq!(row(&rs, "iconTheme").value, "Nerd Font");
+        assert_eq!(row(&rs, "iconTheme").value, "Auto");
         assert_eq!(row(&rs, "cursorStyle").value, "line");
         assert_eq!(row(&rs, "tabSize").value, "2");
         assert_eq!(row(&rs, "formatters").value, "none");
@@ -1080,7 +1085,7 @@ mod tests {
         assert_eq!(step_value("wrap", &c, -1, &cx), Some(json!(false)));
         assert_eq!(step_value("theme", &c, 1, &cx), Some(json!("light")));
         assert_eq!(step_value("theme", &c, -1, &cx), Some(json!("nord")));
-        assert_eq!(step_value("iconTheme", &c, -1, &cx), Some(json!("unicode")));
+        assert_eq!(step_value("iconTheme", &c, -1, &cx), Some(json!("nerd")));
         assert_eq!(step_value("cursorStyle", &c, -1, &cx), Some(json!("block")));
         assert_eq!(step_value("tabSize", &c, 1, &cx), Some(json!(4)));
         assert_eq!(step_value("tabSize", &c, -1, &cx), Some(json!(8)));
@@ -1125,7 +1130,8 @@ mod tests {
         );
         assert_eq!(th[2].0, json!("nord"));
         let ic = pick_options("iconTheme", &c, &cx);
-        assert_eq!(ic[0], (json!("none"), "None".to_string(), String::new()));
+        assert_eq!(ic[0], (json!("auto"), "Auto".to_string(), String::new()));
+        assert_eq!(ic[1], (json!("none"), "None".to_string(), String::new()));
         assert_eq!(
             pick_options("tabSize", &c, &cx)
                 .iter()
@@ -1334,8 +1340,9 @@ mod tests {
         let rs = rows(&cfg, &PartialConfig::new(), ConfigScope::User, &cx);
         assert_eq!(row(&rs, "iconTheme").value, "none");
         let opts = pick_options("iconTheme", &cfg, &cx);
-        assert_eq!(opts[0], (json!("none"), "none".into(), String::new()));
-        assert_eq!(opts[1], (json!("unicode"), "Unicode".into(), String::new()));
+        assert_eq!(opts[0], (json!("auto"), "Auto".into(), String::new()));
+        assert_eq!(opts[1], (json!("none"), "none".into(), String::new()));
+        assert_eq!(opts[2], (json!("unicode"), "Unicode".into(), String::new()));
     }
 
     #[test]
