@@ -251,7 +251,7 @@ fn notify_remote(host: &str, target_dir: &Path) {
 }
 
 /// Format a byte count into a compact, fixed-feel human string for the file tree:
-/// e.g. `0B`, `512B`, `4.0K`, `820M`, `14.2G`, `1.2T`.
+/// e.g. `0B`, `512B`, `4K`, `820M`, `14.2G`, `1.2T` (omitting trailing `.0`).
 pub fn format_bytes_compact(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "K", "M", "G", "T", "P"];
     if bytes < 1024 {
@@ -272,7 +272,12 @@ pub fn format_bytes_compact(bytes: u64) -> String {
     if val >= 100.0 {
         format!("{val:.0}{unit}")
     } else {
-        format!("{val:.1}{unit}")
+        let tenths = (val * 10.0).round() as u64;
+        if tenths % 10 == 0 {
+            format!("{}{unit}", tenths / 10)
+        } else {
+            format!("{}.{}{unit}", tenths / 10, tenths % 10)
+        }
     }
 }
 
@@ -285,8 +290,8 @@ mod tests {
         assert_eq!(format_bytes_compact(0), "0B");
         assert_eq!(format_bytes_compact(512), "512B");
         assert_eq!(format_bytes_compact(1023), "1023B");
-        assert_eq!(format_bytes_compact(1024), "1.0K");
-        assert_eq!(format_bytes_compact(4096), "4.0K");
+        assert_eq!(format_bytes_compact(1024), "1K");
+        assert_eq!(format_bytes_compact(4096), "4K");
         assert_eq!(format_bytes_compact(820 * 1024 * 1024), "820M");
         assert_eq!(
             format_bytes_compact((14.2 * 1024.0 * 1024.0 * 1024.0) as u64),

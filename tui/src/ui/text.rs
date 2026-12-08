@@ -103,8 +103,8 @@ pub(crate) fn cut_left(s: &str, width: usize) -> String {
     out
 }
 
-/// Format byte sizes compactly (`14.2G`, `820M`, `4.0K`, `512B`) into a stack buffer
-/// with zero heap allocation.
+/// Format byte sizes compactly (`14.2G`, `820M`, `4K`, `512B`) into a stack buffer
+/// with zero heap allocation (omitting trailing `.0`).
 pub(crate) fn format_bytes_compact_buf(bytes: u64, buf: &mut [u8; 16]) -> &str {
     use std::io::Write;
     let mut cursor = std::io::Cursor::new(&mut buf[..]);
@@ -124,7 +124,12 @@ pub(crate) fn format_bytes_compact_buf(bytes: u64, buf: &mut [u8; 16]) -> &str {
         if val >= 100.0 {
             let _ = write!(cursor, "{val:.0}{unit}");
         } else {
-            let _ = write!(cursor, "{val:.1}{unit}");
+            let tenths = (val * 10.0).round() as u64;
+            if tenths % 10 == 0 {
+                let _ = write!(cursor, "{}{unit}", tenths / 10);
+            } else {
+                let _ = write!(cursor, "{}.{}{unit}", tenths / 10, tenths % 10);
+            }
         }
     }
     let len = cursor.position() as usize;
@@ -198,7 +203,7 @@ mod tests {
         assert_eq!(wrap_text("abcdefg", 3), vec!["abc", "def", "g"]);
         let mut b = [0u8; 16];
         assert_eq!(format_bytes_compact_buf(512, &mut b), "512B");
-        assert_eq!(format_bytes_compact_buf(4096, &mut b), "4.0K");
+        assert_eq!(format_bytes_compact_buf(4096, &mut b), "4K");
         assert_eq!(format_bytes_compact_buf(820 * 1024 * 1024, &mut b), "820M");
         assert_eq!(format_bytes_compact_buf(15_247_133_900, &mut b), "14.2G");
     }

@@ -137,7 +137,7 @@ fn remote_ssh_base_args_and_session() {
 fn format_bytes_compact_and_missing_dir_sizes() {
     assert_eq!(dq_sizes::format_bytes_compact(0), "0B");
     assert_eq!(dq_sizes::format_bytes_compact(512), "512B");
-    assert_eq!(dq_sizes::format_bytes_compact(4 * 1024), "4.0K");
+    assert_eq!(dq_sizes::format_bytes_compact(4 * 1024), "4K");
     assert_eq!(dq_sizes::format_bytes_compact(820 * 1024 * 1024), "820M");
     assert_eq!(
         dq_sizes::format_bytes_compact((14.2 * 1024.0 * 1024.0 * 1024.0) as u64),

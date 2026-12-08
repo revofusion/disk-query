@@ -1075,7 +1075,7 @@ fn servers_panel_file_tree_sizes_sort_and_remote_chrome() {
             assert_eq!(shits.hit(dx, dy).map(|r| &r.target), Some(&HitTarget::TreeSortToggle));
             assert!(has(&sbuf, "3.6G"));
             assert!(has(&sbuf, "692K"));
-            assert!(has(&sbuf, "56.0K"));
+            assert!(has(&sbuf, "56K"));
             assert!(has(&sbuf, "—"));
             // `M` git mark is replaced by `3.6G` ending at col 28 (`G`).
             let (_, src_y2) = find(&sbuf, "\u{f07c} src").unwrap();
