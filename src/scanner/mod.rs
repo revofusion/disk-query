@@ -133,11 +133,19 @@ pub fn is_private_dir_name(name: &[u8]) -> bool {
     )
 }
 
+/// Strip optional `/System/Volumes/Data` APFS data-volume prefix on macOS.
+#[cfg(target_os = "macos")]
+#[inline]
+fn strip_macos_data_vol(path: &[u8]) -> &[u8] {
+    path.strip_prefix(b"/System/Volumes/Data").unwrap_or(path)
+}
+
 /// Returns true if `parent_path` is a macOS user home directory (`/Users/<user>`).
 #[cfg(target_os = "macos")]
 #[inline]
 fn is_macos_user_home_bytes(parent_path: &[u8]) -> bool {
-    let Some(rest) = parent_path.strip_prefix(b"/Users/") else {
+    let p = strip_macos_data_vol(parent_path);
+    let Some(rest) = p.strip_prefix(b"/Users/") else {
         return false;
     };
     let rest = rest.strip_suffix(b"/").unwrap_or(rest);
@@ -148,7 +156,8 @@ fn is_macos_user_home_bytes(parent_path: &[u8]) -> bool {
 #[cfg(target_os = "macos")]
 #[inline]
 fn is_macos_user_subpath_bytes(parent_path: &[u8], subpath: &[u8]) -> bool {
-    let Some(rest) = parent_path.strip_prefix(b"/Users/") else {
+    let p = strip_macos_data_vol(parent_path);
+    let Some(rest) = p.strip_prefix(b"/Users/") else {
         return false;
     };
     let Some(slash) = rest.iter().position(|&b| b == b'/') else {
@@ -162,14 +171,18 @@ fn is_macos_user_subpath_bytes(parent_path: &[u8], subpath: &[u8]) -> bool {
     after_user == subpath
 }
 
-/// macOS TCC-protected directories that trigger interactive system consent popups
-/// ("“dq” would like to access files in your Desktop/Music/Documents/Downloads folder")
+/// macOS TCC-protected directories (folders + macOS 15+ App Container / Media Library data)
+/// that trigger interactive system consent popups ("“dq” would like to access files in your
+/// Desktop/Music/Documents/Downloads folder" or "access data from other apps — Apple Music")
 /// when opened by background LaunchAgents or unbundled CLI tools.
 /// Checked *before* `openat()` / `read_dir_entries()` when `skip_private` is enabled.
 #[cfg(target_os = "macos")]
 #[inline]
 pub fn is_macos_tcc_dir(parent_path: &[u8], name: &[u8]) -> bool {
-    if name.ends_with(b".photoslibrary") {
+    if name.ends_with(b".photoslibrary")
+        || name.ends_with(b".musiclibrary")
+        || name.ends_with(b".tvlibrary")
+    {
         return true;
     }
     if is_macos_user_home_bytes(parent_path) {
@@ -179,26 +192,70 @@ pub fn is_macos_tcc_dir(parent_path: &[u8], name: &[u8]) -> bool {
         );
     }
     if is_macos_user_subpath_bytes(parent_path, b"Library") {
+        if name.starts_with(b"com.apple.") {
+            return true;
+        }
         return matches!(
             name,
-            b"Calendars"
+            b"Accounts"
+                | b"AppleMediaServices"
+                | b"Application Scripts"
+                | b"Assistant"
+                | b"Assistants"
+                | b"Biome"
+                | b"Calendars"
+                | b"CloudStorage"
                 | b"Contacts"
-                | b"Reminders"
-                | b"Safari"
+                | b"ContainerManager"
+                | b"Containers"
+                | b"CoreDuet"
+                | b"CoreFollowUp"
+                | b"Daemon Containers"
+                | b"DataDeliveryServices"
+                | b"DoNotDisturb"
+                | b"DuetExpertCenter"
+                | b"Finance"
+                | b"FinanceBackup"
+                | b"FrontBoard"
+                | b"GameKit"
+                | b"Group Containers"
+                | b"Health"
                 | b"HomeKit"
-                | b"Suggestions"
+                | b"HTTPStorages"
+                | b"IdentityServices"
+                | b"IntelligencePlatform"
+                | b"iTunes"
+                | b"Maps"
+                | b"Media"
+                | b"Metadata"
+                | b"Mobile Documents"
+                | b"Music"
+                | b"Notes"
+                | b"PassKit"
                 | b"PersonalizationPortrait"
                 | b"Photos"
-                | b"Mobile Documents"
-                | b"Accounts"
-                | b"Biome"
-                | b"CoreDuet"
+                | b"Podcasts"
+                | b"Preferences"
+                | b"Reminders"
+                | b"Safari"
+                | b"Saved Application State"
+                | b"ScreenTime"
+                | b"Sharing"
+                | b"StatusKit"
+                | b"Suggestions"
+                | b"SyncedPreferences"
+                | b"SyncServices"
                 | b"Trial"
+                | b"TV"
+                | b"VoiceTrigger"
                 | b"Weather"
-                | b"CloudStorage"
+                | b"WebKit"
         );
     }
     if is_macos_user_subpath_bytes(parent_path, b"Library/Application Support") {
+        if name.starts_with(b"com.apple.") {
+            return true;
+        }
         return matches!(
             name,
             b"AddressBook"
@@ -206,9 +263,16 @@ pub fn is_macos_tcc_dir(parent_path: &[u8], name: &[u8]) -> bool {
                 | b"CallHistoryTransactions"
                 | b"CloudDocs"
                 | b"FileProvider"
+                | b"iLifeAssetManagement"
+                | b"Knowledge"
                 | b"MobileSync"
-                | b"com.apple.TCC"
+                | b"SyncServices"
         );
+    }
+    if is_macos_user_subpath_bytes(parent_path, b"Library/Caches") {
+        if name.starts_with(b"com.apple.") {
+            return true;
+        }
     }
     false
 }

@@ -596,6 +596,22 @@ fn private_and_macos_tcc_filtering_in_delta_and_paths() {
             home,
             Path::new("/Users/alice/Library/Application Support/AddressBook/x")
         ));
+        // macOS 15+ App Container / Apple Music / Media Library data protection paths
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Library/Containers/com.apple.Music/Data")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Library/Group Containers/243LU875E5.groups.com.apple.podcasts")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Library/Daemon Containers/abc")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Library/HTTPStorages/com.apple.Music")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Library/com.apple.iTunesCloud")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Library/AppleMediaServices")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Library/Application Support/com.apple.iTunesCloud/URLBags/Music")));
+        assert!(is_private_or_tcc_under_root(home, Path::new("/Users/alice/Library/Caches/com.apple.nsurlsessiond/Downloads/com.apple.Music")));
+        assert!(is_private_or_tcc_under_root(
+            Path::new("/System/Volumes/Data/Users/alice"),
+            Path::new("/System/Volumes/Data/Users/alice/Library/Containers/com.apple.Music")
+        ));
+        // Developer / Homebrew / normal user caches inside Library MUST remain scannable!
+        assert!(!is_private_or_tcc_under_root(home, Path::new("/Users/alice/Library/Developer/Xcode")));
+        assert!(!is_private_or_tcc_under_root(home, Path::new("/Users/alice/Library/Caches/Homebrew")));
         // Nested project dirs named Desktop or Music MUST NOT be skipped!
         assert!(!is_private_or_tcc_under_root(home, Path::new("/Users/alice/Projects/app/Desktop")));
         assert!(!is_private_or_tcc_under_root(home, Path::new("/Users/alice/Projects/app/Music")));
