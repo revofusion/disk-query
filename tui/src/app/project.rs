@@ -262,7 +262,7 @@ impl App {
         SidebarState { view: self.sidebar_view, focused, review_count, body }
     }
 
-    fn project_tabs(&self) -> TabStripState {
+    pub(crate) fn project_tabs(&self) -> TabStripState {
         let icons = self.config.tab_icons.then(|| self.theme.icons.as_ref()).flatten();
         let tabs: Vec<TabEntry> = self
             .tabs
@@ -296,6 +296,7 @@ impl App {
         TabStripState {
             tabs,
             active,
+            scroll_x: self.tab_scroll_x,
             can_back: !self.back.is_empty(),
             can_forward: !self.forward.is_empty(),
             markdown,

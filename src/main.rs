@@ -220,15 +220,24 @@ enum Commands {
         background: bool,
     },
 
-    /// Fast one-shot incremental delta update (macOS FSEvents journal or Linux ZFS diff)
+    /// Self-update `dq` to the latest GitHub release (or update a `.dqi` index when a path is given)
+    #[command(visible_aliases = ["upgrade", "self-update"])]
     Update {
-        /// Root directory matching the index
-        #[arg(default_value = ".")]
-        root: PathBuf,
-        /// Stay on one filesystem
+        /// Optional root directory to incrementally update its `.dqi` index (omit to self-update `dq`)
+        root: Option<PathBuf>,
+        /// Check whether a newer `dq` release is available without installing it
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if already on the latest `dq` version
+        #[arg(long)]
+        force: bool,
+        /// Install a specific release tag (e.g. `v0.2.7`)
+        #[arg(long)]
+        version: Option<String>,
+        /// Stay on one filesystem (when updating an index)
         #[arg(short = 'x', long)]
         one_file_system: bool,
-        /// Worker threads
+        /// Worker threads (when updating an index)
         #[arg(short = 'j', long)]
         threads: Option<usize>,
         /// Optional Linux ZFS dataset name (e.g. nvme/guests) for instant zfs diff updates
@@ -1104,28 +1113,41 @@ fn run(cli: Cli) -> Result<(), String> {
 
         Commands::Update {
             root,
+            check,
+            force,
+            version,
             one_file_system,
             threads,
             zfs_dataset,
         } => {
-            let mut opts = ScanOptions::default();
-            opts.one_file_system = one_file_system;
-            if let Some(t) = threads {
-                opts.threads = t.max(1);
-            }
-            let canonical_root = canonicalize_clean(&root);
-            let index_path = match explicit_index {
-                Some(p) => p,
-                None => resolve_index_for_query(None, Some(&canonical_root), false)
-                    .unwrap_or_else(|_| tree_index_path_for(&canonical_root)),
-            };
-            let effective_root = MmapIndex::open(&index_path)
-                .map(|i| i.root_path())
-                .unwrap_or(canonical_root);
-            update_once(&effective_root, &index_path, &opts, zfs_dataset.as_deref())
-                .map_err(|e| format!("update failed: {e}"))?;
-            if let Ok(live_idx) = MmapIndex::open(&index_path) {
-                let _ = append_history_snapshot(&live_idx, HISTORY_MIN_DIR_BYTES);
+            let is_index_update = root.is_some()
+                || explicit_index.is_some()
+                || one_file_system
+                || threads.is_some()
+                || zfs_dataset.is_some();
+            if !is_index_update || check || force || version.is_some() {
+                run_self_update(version.as_deref(), check, force)?;
+            } else {
+                let root = root.unwrap_or_else(|| PathBuf::from("."));
+                let mut opts = ScanOptions::default();
+                opts.one_file_system = one_file_system;
+                if let Some(t) = threads {
+                    opts.threads = t.max(1);
+                }
+                let canonical_root = canonicalize_clean(&root);
+                let index_path = match explicit_index {
+                    Some(p) => p,
+                    None => resolve_index_for_query(None, Some(&canonical_root), false)
+                        .unwrap_or_else(|_| tree_index_path_for(&canonical_root)),
+                };
+                let effective_root = MmapIndex::open(&index_path)
+                    .map(|i| i.root_path())
+                    .unwrap_or(canonical_root);
+                update_once(&effective_root, &index_path, &opts, zfs_dataset.as_deref())
+                    .map_err(|e| format!("update failed: {e}"))?;
+                if let Ok(live_idx) = MmapIndex::open(&index_path) {
+                    let _ = append_history_snapshot(&live_idx, HISTORY_MIN_DIR_BYTES);
+                }
             }
         }
 
@@ -2557,6 +2579,291 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     }
 
+    Ok(())
+}
+
+const GITHUB_REPO: &str = "revofusion/disk-query";
+
+fn release_target_triple() -> Result<(&'static str, &'static str), String> {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    match (os, arch) {
+        ("macos", "aarch64") => Ok(("aarch64-apple-darwin", "tar.gz")),
+        ("macos", "x86_64") => Ok(("x86_64-apple-darwin", "tar.gz")),
+        ("linux", "x86_64") => Ok(("x86_64-unknown-linux-gnu", "tar.gz")),
+        ("linux", "aarch64") => Ok(("aarch64-unknown-linux-gnu", "tar.gz")),
+        ("windows", "x86_64") => Ok(("x86_64-pc-windows-msvc", "zip")),
+        ("windows", "aarch64") => Ok(("aarch64-pc-windows-msvc", "zip")),
+        _ => Err(format!(
+            "unsupported platform {arch}-{os} for prebuilt releases (build with `cargo install --git https://github.com/{GITHUB_REPO}`)"
+        )),
+    }
+}
+
+fn fetch_latest_release_tag() -> Result<String, String> {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let out = std::process::Command::new("curl")
+        .args([
+            "-fsSL",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: dq-self-update",
+            &url,
+        ])
+        .output()
+        .map_err(|e| format!("failed to run curl to check latest release: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "GitHub release check failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("failed to parse GitHub release JSON: {e}"))?;
+    v.get("tag_name")
+        .and_then(|t| t.as_str())
+        .map(String::from)
+        .ok_or_else(|| "GitHub release response missing tag_name".to_string())
+}
+
+fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("curl")
+        .args(["-fsSL", "-o", &dest.to_string_lossy(), url])
+        .output()
+        .map_err(|e| format!("failed to run curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "download failed ({url}): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn sha256_hex_file(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        for (bin, args) in [
+            ("shasum", vec!["-a", "256"]),
+            ("sha256sum", vec![]),
+        ] {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(args).arg(path);
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    if let Some(hex) = s.split_whitespace().next() {
+                        return Some(hex.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "(Get-FileHash -Algorithm SHA256 -LiteralPath '{}').Hash.ToLower()",
+            path.display()
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
+fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
+    let clean = s.trim().trim_start_matches('v').split('-').next()?;
+    let mut it = clean.split('.');
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next()?.parse().ok()?;
+    let patch = it.next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn run_self_update(requested_version: Option<&str>, check_only: bool, force: bool) -> Result<(), String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let (target, ext) = release_target_triple()?;
+
+    let tag = match requested_version {
+        Some(v) => {
+            if v.starts_with('v') {
+                v.to_string()
+            } else {
+                format!("v{v}")
+            }
+        }
+        None => fetch_latest_release_tag()?,
+    };
+    let latest_ver = tag.trim_start_matches('v');
+    let already_up_to_date = requested_version.is_none()
+        && match (parse_semver(current), parse_semver(latest_ver)) {
+            (Some(cur), Some(lat)) => cur >= lat,
+            _ => latest_ver == current,
+        };
+
+    if check_only {
+        if already_up_to_date {
+            if latest_ver == current {
+                println!("dq v{current} is up to date.");
+            } else {
+                println!("dq v{current} is already ahead of latest published release {tag}.");
+            }
+        } else {
+            println!("Update available: dq v{current} -> {tag}");
+            println!("Run `dq update` to install.");
+        }
+        return Ok(());
+    }
+
+    if !force && (already_up_to_date || latest_ver == current) {
+        println!("dq v{current} is already up to date (use --force to reinstall).");
+        return Ok(());
+    }
+
+    let archive_name = format!("dq-{target}.{ext}");
+    let base_url = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
+    let archive_url = format!("{base_url}/{archive_name}");
+    let checksums_url = format!("{base_url}/checksums.txt");
+
+    let tmp_dir = std::env::temp_dir().join(format!("dq-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create temp dir: {e}"))?;
+
+    struct CleanDir(PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = CleanDir(tmp_dir.clone());
+
+    eprintln!("Downloading dq {tag} ({archive_name})...");
+    let archive_path = tmp_dir.join(&archive_name);
+    download_url_to_file(&archive_url, &archive_path)?;
+
+    // Verify SHA-256 against release checksums.txt when available
+    let checksums_path = tmp_dir.join("checksums.txt");
+    if download_url_to_file(&checksums_url, &checksums_path).is_ok() {
+        if let Ok(text) = std::fs::read_to_string(&checksums_path) {
+            if let Some(expected) = text.lines().find_map(|line| {
+                let mut parts = line.split_whitespace();
+                let hash = parts.next()?;
+                let name = parts.next()?.trim_start_matches('*');
+                (name == archive_name).then(|| hash.to_ascii_lowercase())
+            }) {
+                if let Some(actual) = sha256_hex_file(&archive_path) {
+                    if actual != expected {
+                        return Err(format!(
+                            "SHA-256 mismatch for {archive_name}: expected {expected}, got {actual}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Extract binary
+    let extract_dir = tmp_dir.join("extract");
+    std::fs::create_dir_all(&extract_dir).map_err(|e| format!("create extract dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("tar")
+            .args([
+                "-xzf",
+                &archive_path.to_string_lossy(),
+                "-C",
+                &extract_dir.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("failed to run tar: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "tar extract failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+            archive_path.display(),
+            extract_dir.display()
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .map_err(|e| format!("failed to extract zip: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "zip extract failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+
+    let bin_name = if cfg!(windows) { "dq.exe" } else { "dq" };
+    let extracted_bin = extract_dir.join(bin_name);
+    if !extracted_bin.exists() {
+        return Err(format!("archive did not contain expected binary `{bin_name}`"));
+    }
+
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("cannot locate current executable: {e}"))?;
+    let exe_path = std::fs::canonicalize(&exe_path).unwrap_or(exe_path);
+    let exe_dir = exe_path
+        .parent()
+        .ok_or_else(|| "cannot determine executable directory".to_string())?;
+    let staged = exe_dir.join(format!(".dq.new.{}", std::process::id()));
+
+    std::fs::copy(&extracted_bin, &staged)
+        .map_err(|e| format!("stage new binary at {}: {e}", staged.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("codesign")
+            .args(["--force", "--sign", "-", &staged.to_string_lossy()])
+            .output();
+    }
+
+    #[cfg(windows)]
+    {
+        let old = exe_dir.join("dq.exe.old");
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(&exe_path, &old)
+            .map_err(|e| format!("backup existing binary: {e}"))?;
+        if let Err(e) = std::fs::rename(&staged, &exe_path) {
+            let _ = std::fs::rename(&old, &exe_path);
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("install new binary: {e}"));
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(&staged, &exe_path) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("replace {}: {e}", exe_path.display()));
+        }
+    }
+
+    println!("Updated dq v{current} -> {tag} ({})", exe_path.display());
     Ok(())
 }
 

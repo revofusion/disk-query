@@ -1,19 +1,18 @@
-//! Editor tab strip (druk's `Tabs.tsx`): `← → ‹N  tab ×  N›  ¶ preview`.
+//! Smoothly horizontally scrollable editor tab strip: `tab ×  tab ×  ¶ preview`.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
+use ratatui::style::{Color, Style};
 
 use crate::types::{HitTarget, Severity, TabEntry, TabStripState, UiColors, glyphs};
 
 use super::draw::{Cx, fill, italic, put, st, width};
 use super::sidebar::parse_hex;
-use super::text::cut;
+use super::text::{char_width, cut};
 
 const MAX_LABEL: usize = 18;
 const CHROME: u16 = 4; // indicator(1) + space(1) + close(1) + right-pad(1)
 const SLOT: u16 = 2; // icon/severity glyph + space
-const NAV_WIDTH: u16 = 5; // " ←" (2) + " → " (3)
 const PREVIEW_WIDTH: u16 = 11; // " ¶ preview " (1 + 9 + 1)
 
 fn severity_color(sev: Severity, c: &UiColors) -> Color {
@@ -24,49 +23,77 @@ fn severity_color(sev: Severity, c: &UiColors) -> Color {
     }
 }
 
-fn tab_width(tab: &TabEntry) -> u16 {
+pub(crate) fn tab_width(tab: &TabEntry) -> u16 {
     let short = cut(&tab.title, MAX_LABEL);
     let slot = if tab.severity.is_some() || tab.icon.is_some() { SLOT } else { 0 };
     width(&short) + CHROME + slot
 }
 
-fn visible_range(tabs: &[TabEntry], active: Option<usize>, budget: u16) -> (usize, usize) {
-    if tabs.is_empty() {
-        return (0, 0);
+/// Return `(start_col, end_col, total_width)` for `tabs[idx]` in virtual tab-strip coordinates.
+pub(crate) fn tab_span(tabs: &[TabEntry], idx: usize) -> (u16, u16, u16) {
+    let mut vx: u16 = 0;
+    let mut start = 0u16;
+    let mut end = 0u16;
+    for (i, t) in tabs.iter().enumerate() {
+        let w = tab_width(t);
+        if i == idx {
+            start = vx;
+            end = vx.saturating_add(w);
+        }
+        vx = vx.saturating_add(w);
     }
-    let act = active.unwrap_or(0).min(tabs.len() - 1);
-    let mut first = act;
-    let mut last = act;
-    let mut used = tab_width(&tabs[act]);
+    (start, end, vx)
+}
 
-    let overflow_w = |f: usize, l: usize| -> u16 {
-        let mut w = 0u16;
-        if f > 0 {
-            w += 2 + f.to_string().len() as u16; // " ‹N"
-        }
-        let after = tabs.len() - 1 - l;
-        if after > 0 {
-            w += 3 + after.to_string().len() as u16; // " N› "
-        }
-        w
-    };
-
-    while first > 0 || last < tabs.len() - 1 {
-        let prev_w = if first > 0 { tab_width(&tabs[first - 1]) } else { u16::MAX };
-        let next_w = if last < tabs.len() - 1 { tab_width(&tabs[last + 1]) } else { u16::MAX };
-        let (cand_first, cand_last, add) = if next_w <= prev_w {
-            (first, last + 1, next_w)
-        } else {
-            (first - 1, last, prev_w)
-        };
-        if used.saturating_add(add).saturating_add(overflow_w(cand_first, cand_last)) > budget {
-            break;
-        }
-        first = cand_first;
-        last = cand_last;
-        used += add;
+/// Paint `s` starting at virtual column `vx` into `[view_left, view_right)` scrolled left
+/// by `scroll_x`, clipping cleanly cell-by-cell at both left and right edges.
+/// Returns the virtual column after `s`.
+#[allow(clippy::too_many_arguments)]
+fn put_virtual(
+    buf: &mut Buffer,
+    mut vx: u16,
+    scroll_x: u16,
+    view_left: u16,
+    view_right: u16,
+    y: u16,
+    s: &str,
+    style: Style,
+) -> u16 {
+    if y < buf.area.top() || y >= buf.area.bottom() {
+        return vx.saturating_add(width(s));
     }
-    (first, last + 1)
+    let left_i = i32::from(view_left);
+    let right_i = i32::from(view_right.min(buf.area.right()));
+    let scroll_i = i32::from(scroll_x);
+
+    for ch in s.chars() {
+        if ch.is_control() && ch != '\t' {
+            continue;
+        }
+        let cw: u16 = if ch == '\t' { 1 } else { char_width(ch) as u16 };
+        if cw == 0 {
+            continue;
+        }
+        let sx = left_i + i32::from(vx) - scroll_i;
+        if sx >= left_i && sx + i32::from(cw) <= right_i {
+            let ux = sx as u16;
+            if let Some(cell) = buf.cell_mut((ux, y)) {
+                let mut tmp = [0u8; 4];
+                let sym = if ch == '\t' { " " } else { ch.encode_utf8(&mut tmp) };
+                cell.set_symbol(sym);
+                cell.set_style(style);
+            }
+            // Clear trailing cells for wide (2-col) glyphs.
+            for k in 1..cw {
+                if let Some(cell) = buf.cell_mut((ux + k, y)) {
+                    cell.set_symbol("");
+                    cell.set_style(style);
+                }
+            }
+        }
+        vx = vx.saturating_add(cw);
+    }
+    vx
 }
 
 pub(crate) fn render(buf: &mut Buffer, area: Rect, state: &TabStripState, cx: &mut Cx) {
@@ -77,31 +104,11 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, state: &TabStripState, cx: &m
     fill(buf, area, c.bar_bg);
 
     let y = area.y;
-    let mut x = area.x;
-
-    // Navigation arrows: always drawn so tabs never jump.
-    if x + 2 <= area.right() {
-        let back_rect = Rect::new(x, y, 2, 1);
-        let bg = if cx.hovered(back_rect) { c.hover_bg } else { c.bar_bg };
-        let fg = if state.can_back { c.dim } else { c.faint };
-        fill(buf, back_rect, bg);
-        put(buf, x + 1, y, glyphs::NAV_BACK, st(fg, bg), back_rect.right());
-        cx.hit(back_rect, HitTarget::NavBack);
-        x += 2;
-    }
-    if x + 3 <= area.right() {
-        let fwd_rect = Rect::new(x, y, 3, 1);
-        let bg = if cx.hovered(fwd_rect) { c.hover_bg } else { c.bar_bg };
-        let fg = if state.can_forward { c.dim } else { c.faint };
-        fill(buf, fwd_rect, bg);
-        put(buf, x + 1, y, glyphs::NAV_FORWARD, st(fg, bg), fwd_rect.right());
-        cx.hit(fwd_rect, HitTarget::NavForward);
-        x += 3;
-    }
+    let tabs_left = area.x;
 
     // Markdown toggle button anchored on the right edge.
     let tabs_right = if let Some(rendered) = state.markdown {
-        if area.width >= NAV_WIDTH + PREVIEW_WIDTH {
+        if area.width >= PREVIEW_WIDTH {
             let mx = area.right() - PREVIEW_WIDTH;
             let md_rect = Rect::new(mx, y, PREVIEW_WIDTH, 1);
             let bg = if cx.hovered(md_rect) { c.hover_bg } else { c.bar_bg };
@@ -118,39 +125,55 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, state: &TabStripState, cx: &m
         area.right()
     };
 
+    let viewport_w = tabs_right.saturating_sub(tabs_left);
+    let tabs_viewport = Rect::new(tabs_left, y, viewport_w, 1);
+    cx.hits.viewports.tabs_rect = tabs_viewport;
+
     if state.tabs.is_empty() {
-        put(buf, x, y, glyphs::NO_FILES, st(c.faint, c.bar_bg), tabs_right);
+        cx.hits.viewports.tabs_content_width = 0;
+        put(buf, tabs_left, y, glyphs::NO_FILES, st(c.faint, c.bar_bg), tabs_right);
         return;
     }
 
-    let budget = tabs_right.saturating_sub(x);
-    let (first, end) = visible_range(&state.tabs, state.active, budget);
-    let before = first;
-    let after = state.tabs.len() - end;
+    let total_w: u16 = state
+        .tabs
+        .iter()
+        .fold(0u16, |acc, t| acc.saturating_add(tab_width(t)));
+    cx.hits.viewports.tabs_content_width = total_w;
 
-    // Leading overflow indicator `‹N`.
-    if before > 0 && x < tabs_right {
-        let s = format!(" {}{}", glyphs::OVERFLOW_BEFORE, before);
-        let w = width(&s).min(tabs_right - x);
-        let r = Rect::new(x, y, w, 1);
-        let bg = if cx.hovered(r) { c.hover_bg } else { c.bar_bg };
-        fill(buf, r, bg);
-        put(buf, x, y, &s, st(c.dim, bg), r.right());
-        cx.hit(r, HitTarget::TabOverflow);
-        x = r.right();
+    if viewport_w == 0 {
+        return;
     }
 
-    // Visible tabs.
-    for (idx, tab) in state.tabs[first..end].iter().enumerate() {
-        let tab_idx = first + idx;
-        if x >= tabs_right {
-            break;
-        }
-        let active = state.active == Some(tab_idx);
+    let max_scroll = total_w.saturating_sub(viewport_w);
+    let scroll_x = state.scroll_x.min(max_scroll);
+    let view_end_v = scroll_x.saturating_add(viewport_w);
+
+    let mut vx: u16 = 0;
+    for (tab_idx, tab) in state.tabs.iter().enumerate() {
         let short = cut(&tab.title, MAX_LABEL);
         let slot: u16 = if tab.severity.is_some() || tab.icon.is_some() { SLOT } else { 0 };
-        let w = (1 + slot + width(&short) + 3).min(tabs_right - x);
-        let tab_rect = Rect::new(x, y, w, 1);
+        let w = width(&short) + CHROME + slot;
+        let vx0 = vx;
+        let vx1 = vx.saturating_add(w);
+        vx = vx1;
+
+        if vx1 <= scroll_x {
+            continue;
+        }
+        if vx0 >= view_end_v {
+            break;
+        }
+
+        let vis_x0 = tabs_left + vx0.saturating_sub(scroll_x);
+        let vis_x1 = (tabs_left + vx1.saturating_sub(scroll_x)).min(tabs_right);
+        let vis_w = vis_x1.saturating_sub(vis_x0);
+        if vis_w == 0 {
+            continue;
+        }
+
+        let tab_rect = Rect::new(vis_x0, y, vis_w, 1);
+        let active = state.active == Some(tab_idx);
         let row_hovered = cx.hovered(tab_rect);
         let bg = if active {
             c.bg
@@ -162,21 +185,48 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, state: &TabStripState, cx: &m
         fill(buf, tab_rect, bg);
         cx.hit(tab_rect, HitTarget::Tab(tab_idx));
 
-        let mut tx = x;
+        let mut cur_vx = vx0;
         // Active indicator `▎` or space.
         let ind = if active { glyphs::ACTIVE_TAB } else { " " };
-        tx = put(buf, tx, y, ind, st(c.accent, bg), tab_rect.right());
+        cur_vx = put_virtual(
+            buf,
+            cur_vx,
+            scroll_x,
+            tabs_left,
+            tabs_right,
+            y,
+            ind,
+            st(c.accent, bg),
+        );
 
         // Diagnostic glyph replaces file icon.
         if let Some(sev) = tab.severity {
-            tx = put(buf, tx, y, &format!("{} ", sev.glyph()), st(severity_color(sev, &c), bg), tab_rect.right());
+            cur_vx = put_virtual(
+                buf,
+                cur_vx,
+                scroll_x,
+                tabs_left,
+                tabs_right,
+                y,
+                &format!("{} ", sev.glyph()),
+                st(severity_color(sev, &c), bg),
+            );
         } else if let Some(icon) = &tab.icon {
             let ic = icon
                 .color
                 .as_deref()
                 .and_then(parse_hex)
                 .unwrap_or(if active { c.dim } else { c.faint });
-            tx = put(buf, tx, y, &format!("{} ", icon.glyph), st(ic, bg), tab_rect.right());
+            cur_vx = put_virtual(
+                buf,
+                cur_vx,
+                scroll_x,
+                tabs_left,
+                tabs_right,
+                y,
+                &format!("{} ", icon.glyph),
+                st(ic, bg),
+            );
         }
 
         // Title (italic when preview tab).
@@ -189,35 +239,85 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, state: &TabStripState, cx: &m
         if tab.preview {
             title_style = italic(title_style);
         }
-        let close_reserve = if tab_rect.width >= 3 { 2 } else { 0 };
-        let title_max = tab_rect.right().saturating_sub(close_reserve);
-        let after_title = put(buf, tx, y, &short, title_style, title_max);
+        let after_title_vx = put_virtual(
+            buf,
+            cur_vx,
+            scroll_x,
+            tabs_left,
+            tabs_right,
+            y,
+            &short,
+            title_style,
+        );
 
-        // Dirty dot `●` or close button `×`.
-        if after_title + 2 <= tab_rect.right() {
-            let cx_pos = after_title + 1;
+        // Dirty dot `●` or close button `×` at exact virtual position `after_title_vx + 1`.
+        let close_vx = after_title_vx.saturating_add(1);
+        if close_vx >= scroll_x && close_vx < view_end_v {
+            let cx_pos = tabs_left + (close_vx - scroll_x);
             let close_rect = Rect::new(cx_pos, y, 1, 1);
             let close_hovered = cx.hovered(close_rect);
             if tab.dirty {
-                put(buf, cx_pos, y, glyphs::DIRTY, st(c.dirty, bg), tab_rect.right());
+                put(buf, cx_pos, y, glyphs::DIRTY, st(c.dirty, bg), tabs_right);
             } else if active || row_hovered || close_hovered {
                 let close_fg = if close_hovered { c.text } else { c.dim };
-                put(buf, cx_pos, y, glyphs::CLOSE, st(close_fg, bg), tab_rect.right());
+                put(buf, cx_pos, y, glyphs::CLOSE, st(close_fg, bg), tabs_right);
             }
             cx.hit(close_rect, HitTarget::TabClose(tab_idx));
         }
+    }
+}
 
-        x = tab_rect.right();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::TabId;
+    use std::path::PathBuf;
+
+    fn mk_tab(name: &str) -> TabEntry {
+        TabEntry {
+            id: TabId::File(PathBuf::from(name)),
+            title: name.to_string(),
+            dirty: false,
+            preview: false,
+            severity: None,
+            icon: None,
+        }
     }
 
-    // Trailing overflow indicator `N›`.
-    if after > 0 && x < tabs_right {
-        let s = format!(" {}{} ", after, glyphs::OVERFLOW_AFTER);
-        let w = width(&s).min(tabs_right - x);
-        let r = Rect::new(x, y, w, 1);
-        let bg = if cx.hovered(r) { c.hover_bg } else { c.bar_bg };
-        fill(buf, r, bg);
-        put(buf, x, y, &s, st(c.dim, bg), r.right());
-        cx.hit(r, HitTarget::TabOverflow);
+    #[test]
+    fn tabs_scroll_smoothly_without_arrows_or_overflow_badges() {
+        let theme = crate::ui::theme::resolve(&crate::ui::theme::github_dark(), false, None);
+        let area = Rect::new(0, 0, 24, 1);
+        let tabs = vec![mk_tab("alpha.rs"), mk_tab("beta.rs"), mk_tab("gamma.rs"), mk_tab("delta.rs")];
+
+        let state0 = TabStripState {
+            tabs: tabs.clone(),
+            active: Some(0),
+            scroll_x: 0,
+            can_back: true,
+            can_forward: true,
+            markdown: None,
+        };
+        let mut buf0 = Buffer::empty(area);
+        let mut cx0 = Cx::new(&theme, None, area);
+        render(&mut buf0, area, &state0, &mut cx0);
+        let row0: String = (0..area.width).map(|x| buf0[(x, 0)].symbol()).collect();
+        assert!(!row0.contains('←'), "no back arrow in tab bar: {row0:?}");
+        assert!(!row0.contains('→'), "no forward arrow in tab bar: {row0:?}");
+        assert!(!row0.contains('‹'), "no left overflow badge: {row0:?}");
+        assert!(!row0.contains('›'), "no right overflow badge: {row0:?}");
+        assert!(row0.contains("alpha.rs"), "first tab visible at scroll 0: {row0:?}");
+        assert_eq!(cx0.hits.viewports.tabs_rect, area);
+        assert!(cx0.hits.viewports.tabs_content_width > area.width);
+
+        // Scroll right by 5 columns: smooth single-column clip of first tab, revealing more right tabs.
+        let state5 = TabStripState { scroll_x: 5, ..state0 };
+        let mut buf5 = Buffer::empty(area);
+        let mut cx5 = Cx::new(&theme, None, area);
+        render(&mut buf5, area, &state5, &mut cx5);
+        let row5: String = (0..area.width).map(|x| buf5[(x, 0)].symbol()).collect();
+        assert_ne!(row0, row5);
+        assert!(row5.contains("beta.rs"), "second tab scrolled into view: {row5:?}");
+        assert!(!row5.contains("alpha"), "clipped prefix of alpha.rs scrolled off left: {row5:?}");
     }
 }

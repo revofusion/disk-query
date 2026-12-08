@@ -17,6 +17,38 @@ use crate::sync::chunker::temp_path_for;
 use crate::sync::tree::{EntryKind, SyncEntry};
 
 pub const STATE_VERSION: u32 = 1;
+const STATE_BIN_MAGIC: &[u8; 8] = b"DQST1\0\0\0";
+
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+fn read_u32(buf: &[u8], off: &mut usize) -> Option<u32> {
+    let slice = buf.get(*off..*off + 4)?;
+    *off += 4;
+    Some(u32::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn read_u64(buf: &[u8], off: &mut usize) -> Option<u64> {
+    let slice = buf.get(*off..*off + 8)?;
+    *off += 8;
+    Some(u64::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn read_i64(buf: &[u8], off: &mut usize) -> Option<i64> {
+    let slice = buf.get(*off..*off + 8)?;
+    *off += 8;
+    Some(i64::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn read_str(buf: &[u8], off: &mut usize) -> Option<String> {
+    let len = read_u32(buf, off)? as usize;
+    let slice = buf.get(*off..*off + len)?;
+    *off += len;
+    std::str::from_utf8(slice).ok().map(String::from)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncDirection {
@@ -94,7 +126,8 @@ impl PairState {
         Ok(Self::state_dir()?.join(format!("{pair_id}.state.zst")))
     }
 
-    /// Load persisted state from disk, or return an empty baseline on first sync.
+    /// Load persisted state from disk (fast compact binary `DQST1` with automatic JSON
+    /// fallback for backwards compatibility), or return an empty baseline on first sync.
     pub fn load_or_empty(local_root: &Path, remote_spec: &str) -> Self {
         let pair_id = Self::pair_id_for(local_root, remote_spec);
         let fallback = Self::empty(
@@ -115,13 +148,118 @@ impl PairState {
         if dec.read_to_end(&mut buf).is_err() {
             return fallback;
         }
-        serde_json::from_slice::<Self>(&buf)
-            .ok()
-            .filter(|s| s.version == STATE_VERSION)
-            .unwrap_or(fallback)
+        if buf.starts_with(STATE_BIN_MAGIC) {
+            Self::decode_binary(&buf)
+                .filter(|s| s.version == STATE_VERSION)
+                .unwrap_or(fallback)
+        } else {
+            serde_json::from_slice::<Self>(&buf)
+                .ok()
+                .filter(|s| s.version == STATE_VERSION)
+                .unwrap_or(fallback)
+        }
     }
 
-    /// Atomically persist baseline state as Zstd-compressed JSON.
+    fn encode_binary(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128 + self.entries.len() * 88);
+        out.extend_from_slice(STATE_BIN_MAGIC);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        write_str(&mut out, &self.pair_id);
+        write_str(&mut out, &self.local_root);
+        write_str(&mut out, &self.remote_spec);
+        out.extend_from_slice(&self.local_fsevent_id.to_le_bytes());
+        out.extend_from_slice(&self.remote_fsevent_id.to_le_bytes());
+        out.extend_from_slice(&self.last_sync_unix.to_le_bytes());
+        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for (k, e) in &self.entries {
+            write_str(&mut out, k);
+            let kind_b = match e.kind {
+                EntryKind::File => 0u8,
+                EntryKind::Dir => 1u8,
+                EntryKind::Symlink => 2u8,
+            };
+            let has_hash = e.content_hash != [0u8; 32];
+            let has_link = e.symlink_target.is_some();
+            let flags = kind_b | (u8::from(has_hash) << 2) | (u8::from(has_link) << 3);
+            out.push(flags);
+            out.extend_from_slice(&e.size.to_le_bytes());
+            out.extend_from_slice(&e.mtime_ns.to_le_bytes());
+            out.extend_from_slice(&e.mode.to_le_bytes());
+            if has_hash {
+                out.extend_from_slice(&e.content_hash);
+            }
+            if let Some(ref tgt) = e.symlink_target {
+                write_str(&mut out, tgt);
+            }
+        }
+        out
+    }
+
+    fn decode_binary(buf: &[u8]) -> Option<Self> {
+        if !buf.starts_with(STATE_BIN_MAGIC) {
+            return None;
+        }
+        let mut off = STATE_BIN_MAGIC.len();
+        let version = read_u32(buf, &mut off)?;
+        let pair_id = read_str(buf, &mut off)?;
+        let local_root = read_str(buf, &mut off)?;
+        let remote_spec = read_str(buf, &mut off)?;
+        let local_fsevent_id = read_u64(buf, &mut off)?;
+        let remote_fsevent_id = read_u64(buf, &mut off)?;
+        let last_sync_unix = read_u64(buf, &mut off)?;
+        let count = read_u32(buf, &mut off)? as usize;
+        let mut entries = BTreeMap::new();
+        for _ in 0..count {
+            let k = read_str(buf, &mut off)?;
+            let flags = *buf.get(off)?;
+            off += 1;
+            let kind = match flags & 0x3 {
+                0 => EntryKind::File,
+                1 => EntryKind::Dir,
+                2 => EntryKind::Symlink,
+                _ => return None,
+            };
+            let has_hash = (flags & 0x4) != 0;
+            let has_link = (flags & 0x8) != 0;
+            let size = read_u64(buf, &mut off)?;
+            let mtime_ns = read_i64(buf, &mut off)?;
+            let mode = read_u32(buf, &mut off)?;
+            let mut content_hash = [0u8; 32];
+            if has_hash {
+                let h = buf.get(off..off + 32)?;
+                content_hash.copy_from_slice(h);
+                off += 32;
+            }
+            let symlink_target = if has_link {
+                Some(read_str(buf, &mut off)?)
+            } else {
+                None
+            };
+            entries.insert(
+                k,
+                BaselineEntry {
+                    kind,
+                    size,
+                    mtime_ns,
+                    mode,
+                    content_hash,
+                    symlink_target,
+                },
+            );
+        }
+        Some(Self {
+            version,
+            pair_id,
+            local_root,
+            remote_spec,
+            local_fsevent_id,
+            remote_fsevent_id,
+            last_sync_unix,
+            entries,
+        })
+    }
+
+    /// Atomically persist baseline state as Zstd-compressed compact binary (`DQST1`).
     pub fn save(&mut self) -> io::Result<()> {
         let dir = Self::state_dir()?;
         fs::create_dir_all(&dir)?;
@@ -131,11 +269,10 @@ impl PairState {
             .unwrap_or(0);
         let dest = Self::path_for(&self.pair_id)?;
         let tmp = temp_path_for(&dest);
-        let bytes = serde_json::to_vec(self)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let bytes = self.encode_binary();
         let res = (|| -> io::Result<()> {
             let f = File::create(&tmp)?;
-            let mut enc = zstd::stream::Encoder::new(f, 3)?;
+            let mut enc = zstd::stream::Encoder::new(f, 1)?;
             enc.write_all(&bytes)?;
             let mut f = enc.finish()?;
             f.flush()?;

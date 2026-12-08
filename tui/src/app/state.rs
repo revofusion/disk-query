@@ -528,6 +528,7 @@ pub struct App {
 
     // ── workspace ──
     pub(crate) tabs: Vec<TabId>,
+    pub(crate) tab_scroll_x: u16,
     pub(crate) active: Option<TabId>,
     pub(crate) preview_tab: Option<PathBuf>,
     pub(crate) rendered: HashSet<PathBuf>,

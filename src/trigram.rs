@@ -422,6 +422,8 @@ pub fn build_trigram_index_with_progress(
                 let mut tri_set = FastTrigramSet::new();
                 let mut local_blocks: Vec<(usize, Vec<u32>, Vec<u32>)> = Vec::new();
                 let mut local_bytes = 0usize;
+                let mut cached_parent_id: u32 = crate::format::NO_NODE;
+                let mut cached_parent_path = PathBuf::new();
 
                 loop {
                     let bi = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -434,8 +436,20 @@ pub fn build_trigram_index_with_progress(
                     let mut block_bytes = 0u64;
 
                     for &nid in &cand_ref[start_idx..end_idx] {
-                        let expected_sz = nodes[nid as usize].size as usize;
-                        let full_path = idx.full_path(NodeRef::Base(nid));
+                        let node = &nodes[nid as usize];
+                        let expected_sz = node.size as usize;
+                        let full_path = if node.parent != crate::format::NO_NODE {
+                            if node.parent != cached_parent_id {
+                                cached_parent_id = node.parent;
+                                cached_parent_path = idx.full_path(NodeRef::Base(node.parent));
+                            }
+                            let off = node.name_offset() as usize;
+                            let len = node.name_len() as usize;
+                            let name_os = crate::platform::bytes_to_os_string(&slab[off..off + len]);
+                            cached_parent_path.join(name_os)
+                        } else {
+                            idx.full_path(NodeRef::Base(nid))
+                        };
                         if !read_file_fast(&full_path, expected_sz, &mut file_buf) {
                             continue;
                         }

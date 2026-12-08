@@ -640,20 +640,26 @@ fn resolve_cow_and_snapshots(
     {
         let _ = (idx, candidates, all_unique_nids_for_zfs, zfs_snap_ts);
         use crate::scanner::macos::{
-            collect_apfs_cow_shared_in_subtree, query_apfs_cow_info, EF_MAY_SHARE_BLOCKS,
+            collect_apfs_cow_shared_in_subtree, query_apfs_cow_info, ApfsCowBulkEntry, ApfsCowInfo,
+            EF_MAY_SHARE_BLOCKS,
         };
         use std::sync::atomic::AtomicUsize;
 
-        // Fast parallel bulk scan ONLY of `target_path` for files with `EF_MAY_SHARE_BLOCKS`
-        // (keeps full-disk `dq scan` at peak zero-CMNEXT speed AND captures live APFS clones
-        // even if cloned after the last scan!).
-        let raw_cow: Vec<(u64, u64, PathBuf, u64)> = if target_path.is_dir() {
+        // Single-pass parallel bulk scan ONLY of `target_path` for files with `EF_MAY_SHARE_BLOCKS`
+        // fetching PRIVATESIZE | CLONEID | EXT_FLAGS | CLONE_REFCNT directly inside getattrlistbulk!
+        let raw_cow: Vec<ApfsCowBulkEntry> = if target_path.is_dir() {
             collect_apfs_cow_shared_in_subtree(target_path, threads)
         } else if target_path.is_file() {
             match std::fs::symlink_metadata(target_path) {
                 Ok(m) => {
                     use std::os::unix::fs::MetadataExt;
-                    vec![(m.dev(), m.ino(), target_path.to_path_buf(), m.blocks() * 512)]
+                    vec![ApfsCowBulkEntry {
+                        dev: m.dev(),
+                        inode: m.ino(),
+                        alloc: m.blocks() * 512,
+                        cow_info: query_apfs_cow_info(target_path),
+                        fallback_path: None,
+                    }]
                 }
                 Err(_) => Vec::new(),
             }
@@ -666,65 +672,82 @@ fn resolve_cow_and_snapshots(
         }
 
         // Deduplicate by `(dev, inode)` and skip inodes already counted as hardlink-shared outside `target`!
-        let mut unique_cow_inodes: FxHashMap<(u64, u64), (PathBuf, u64)> = FxHashMap::default();
-        for (dev, ino, path, alloc) in raw_cow {
-            if ino != 0 && hardlink_shared_outside.contains_key(&(dev, ino)) {
+        let mut unique_cow_inodes: FxHashMap<(u64, u64), (u64, Option<ApfsCowInfo>, Option<PathBuf>)> =
+            FxHashMap::default();
+        unique_cow_inodes.reserve(raw_cow.len());
+        for ent in raw_cow {
+            if ent.inode != 0 && hardlink_shared_outside.contains_key(&(ent.dev, ent.inode)) {
                 continue;
             }
             unique_cow_inodes
-                .entry((dev, ino))
+                .entry((ent.dev, ent.inode))
                 .and_modify(|e| {
-                    if alloc > e.1 {
-                        e.1 = alloc;
+                    if ent.alloc > e.0 {
+                        e.0 = ent.alloc;
+                    }
+                    if e.1.is_none() && ent.cow_info.is_some() {
+                        e.1 = ent.cow_info;
                     }
                 })
-                .or_insert((path, alloc));
-        }
-        let cow_list: Vec<(u64, PathBuf, u64)> = unique_cow_inodes
-            .into_iter()
-            .map(|((dev, _), (p, a))| (dev, p, a))
-            .collect();
-        if cow_list.is_empty() {
-            return (0, 0, 0);
+                .or_insert((ent.alloc, ent.cow_info, ent.fallback_path));
         }
 
-        let n_threads = threads.clamp(1, 16).min(cow_list.len());
-        let next = AtomicUsize::new(0);
-        let out: Mutex<Vec<(u64, u64, u64, u64, u64, u32)>> =
-            Mutex::new(Vec::with_capacity(cow_list.len()));
-
-        std::thread::scope(|s| {
-            let next_ref = &next;
-            let out_ref = &out;
-            let list_ref = &cow_list;
-            for _ in 0..n_threads {
-                s.spawn(move || {
-                    let mut local = Vec::new();
-                    loop {
-                        let ci = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if ci >= list_ref.len() {
-                            break;
-                        }
-                        let (dev, ref p, alloc) = list_ref[ci];
-                        if let Some(info) = query_apfs_cow_info(p) {
-                            local.push((
-                                alloc,
-                                dev,
-                                info.private_size,
-                                info.clone_id,
-                                info.ext_flags,
-                                info.clone_refcnt,
-                            ));
-                        }
-                    }
-                    if !local.is_empty() {
-                        out_ref.lock().unwrap().extend(local);
-                    }
-                });
+        let mut queried: Vec<(u64, u64, u64, u64, u64, u32)> =
+            Vec::with_capacity(unique_cow_inodes.len());
+        let mut fallback_list: Vec<(u64, PathBuf, u64)> = Vec::new();
+        for ((dev, _), (alloc, cow_info, fallback_path)) in unique_cow_inodes {
+            if let Some(info) = cow_info {
+                queried.push((
+                    alloc,
+                    dev,
+                    info.private_size,
+                    info.clone_id,
+                    info.ext_flags,
+                    info.clone_refcnt,
+                ));
+            } else if let Some(p) = fallback_path {
+                fallback_list.push((dev, p, alloc));
             }
-        });
+        }
 
-        let queried = out.into_inner().unwrap();
+        if !fallback_list.is_empty() {
+            let n_threads = threads.clamp(1, 16).min(fallback_list.len());
+            let next = AtomicUsize::new(0);
+            let out: Mutex<Vec<(u64, u64, u64, u64, u64, u32)>> =
+                Mutex::new(Vec::with_capacity(fallback_list.len()));
+
+            std::thread::scope(|s| {
+                let next_ref = &next;
+                let out_ref = &out;
+                let list_ref = &fallback_list;
+                for _ in 0..n_threads {
+                    s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let ci = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if ci >= list_ref.len() {
+                                break;
+                            }
+                            let (dev, ref p, alloc) = list_ref[ci];
+                            if let Some(info) = query_apfs_cow_info(p) {
+                                local.push((
+                                    alloc,
+                                    dev,
+                                    info.private_size,
+                                    info.clone_id,
+                                    info.ext_flags,
+                                    info.clone_refcnt,
+                                ));
+                            }
+                        }
+                        if !local.is_empty() {
+                            out_ref.lock().unwrap().extend(local);
+                        }
+                    });
+                }
+            });
+            queried.extend(out.into_inner().unwrap());
+        }
         struct CloneGroup {
             in_target_inodes: u32,
             refcnt: u32,

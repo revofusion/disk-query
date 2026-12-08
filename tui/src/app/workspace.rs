@@ -116,6 +116,7 @@ impl App {
                 remote_dir_cache: HashMap::new(),
             },
             tabs: Vec::new(),
+            tab_scroll_x: 0,
             active: None,
             preview_tab: None,
             rendered: HashSet::new(),
@@ -567,7 +568,41 @@ impl App {
         }
         self.problem_card = None;
         self.active = Some(id);
+        self.keep_active_tab_visible();
         self.request_line_marks();
+    }
+
+    /// Smoothly adjust `tab_scroll_x` so the active tab is fully inside the tab bar viewport.
+    pub(crate) fn keep_active_tab_visible(&mut self) {
+        let vw = self.hit.viewports.tabs_rect.width;
+        let state = self.project_tabs();
+        let Some(act) = state.active else {
+            self.tab_scroll_x = 0;
+            return;
+        };
+        let (x0, x1, total_w) = crate::ui::tabs::tab_span(&state.tabs, act);
+        if vw == 0 {
+            self.tab_scroll_x = self.tab_scroll_x.min(x0);
+            return;
+        }
+        let max_scroll = total_w.saturating_sub(vw);
+        if x0 < self.tab_scroll_x {
+            self.tab_scroll_x = x0;
+        } else if x1 > self.tab_scroll_x.saturating_add(vw) {
+            self.tab_scroll_x = x1.saturating_sub(vw);
+        }
+        self.tab_scroll_x = self.tab_scroll_x.min(max_scroll);
+    }
+
+    /// Clamp `tab_scroll_x` after closing tabs so no blank trailing gap remains.
+    pub(crate) fn clamp_tab_scroll(&mut self) {
+        let vw = self.hit.viewports.tabs_rect.width;
+        if vw == 0 {
+            return;
+        }
+        let state = self.project_tabs();
+        let (_, _, total_w) = crate::ui::tabs::tab_span(&state.tabs, 0);
+        self.tab_scroll_x = self.tab_scroll_x.min(total_w.saturating_sub(vw));
     }
 
     pub(crate) fn nav(&mut self, back: bool) {
@@ -642,11 +677,14 @@ impl App {
             match fallback {
                 Some(f) => self.switch_to(f),
                 None => {
+                    self.tab_scroll_x = 0;
                     if self.sidebar_visible {
                         self.focus = Focus::Tree;
                     }
                 }
             }
+        } else {
+            self.clamp_tab_scroll();
         }
         match id {
             TabId::Page(kind) => {

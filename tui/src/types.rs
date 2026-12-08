@@ -2078,6 +2078,8 @@ pub struct TabEntry {
 pub struct TabStripState {
     pub tabs: Vec<TabEntry>,
     pub active: Option<usize>,
+    /// Horizontal scroll offset in terminal columns for smooth tab-bar scrolling.
+    pub scroll_x: u16,
     pub can_back: bool,
     pub can_forward: bool,
     /// Some(rendered) when the active tab is markdown: draws `¶ preview` / `¶ source`.
@@ -2569,8 +2571,6 @@ pub enum HitTarget {
     Divider,
     NavBack,
     NavForward,
-    /// `‹N` / `N›` (opens the tab picker).
-    TabOverflow,
     /// Index into `TabStripState::tabs`.
     Tab(usize),
     TabClose(usize),
@@ -2619,6 +2619,10 @@ pub struct Viewports {
     pub sidebar_list: u16,
     /// Full sidebar panel rect (including empty area below rows, for wheel scroll hit-testing).
     pub sidebar_rect: Rect,
+    /// Scrollable viewport rect of the editor tab bar (between nav arrows and markdown toggle).
+    pub tabs_rect: Rect,
+    /// Total virtual column width of all tabs in the tab bar.
+    pub tabs_content_width: u16,
     /// Editor text area (excludes gutter, tracks, scrollbar). `width`/`height` are what
     /// `editor::view::build_view` should wrap/window to.
     pub editor_text: Rect,

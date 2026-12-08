@@ -27,7 +27,7 @@ mod servers_panel;
 mod settings_view;
 mod sidebar;
 mod status_bar;
-mod tabs;
+pub(crate) mod tabs;
 mod welcome;
 
 use ratatui::Frame;

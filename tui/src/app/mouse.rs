@@ -72,11 +72,38 @@ impl App {
             })
     }
 
-    /// Horizontal scroll (`ScrollLeft` / `ScrollRight`) in the text editor when wrap is off.
+    fn point_in_tabs(&self, col: u16, row: u16) -> bool {
+        let tr = self.hit.viewports.tabs_rect;
+        tr.width > 0
+            && tr.height > 0
+            && row >= tr.y
+            && row < tr.y.saturating_add(tr.height)
+            && col >= tr.x
+            && col < tr.x.saturating_add(tr.width)
+    }
+
+    fn scroll_tabs_by(&mut self, delta: isize) -> bool {
+        let vw = self.hit.viewports.tabs_rect.width;
+        let total = self.hit.viewports.tabs_content_width;
+        let max_scroll = total.saturating_sub(vw);
+        let next = (self.tab_scroll_x as isize + delta).clamp(0, max_scroll as isize) as u16;
+        if next != self.tab_scroll_x {
+            self.tab_scroll_x = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Horizontal scroll (`ScrollLeft` / `ScrollRight`) in the tab bar or text editor (when wrap is off).
     pub(crate) fn handle_hwheel(&mut self, col: u16, row: u16, delta: isize) -> bool {
-        if delta == 0
-            || !self.overlays.is_empty()
-            || self.point_in_sidebar(col, row)
+        if delta == 0 || !self.overlays.is_empty() {
+            return false;
+        }
+        if self.point_in_tabs(col, row) {
+            return self.scroll_tabs_by(delta);
+        }
+        if self.point_in_sidebar(col, row)
             || self.preview.is_some()
             || self.active_page().is_some()
             || self.is_rendered_active()
@@ -272,7 +299,13 @@ impl App {
             return;
         }
 
-        // 2. Sidebar scroll if cursor is anywhere inside `sidebar_rect` (including empty space below rows).
+        // 2. Tab bar horizontal wheel scroll when hovering over the tab strip.
+        if self.point_in_tabs(col, row) {
+            self.scroll_tabs_by(delta * 3);
+            return;
+        }
+
+        // 3. Sidebar scroll if cursor is anywhere inside `sidebar_rect` (including empty space below rows).
         if self.point_in_sidebar(col, row) {
             self.scroll_sidebar_by(delta);
             return;
@@ -416,13 +449,13 @@ impl App {
             }
             HitTarget::NavBack => self.dispatch(Action::NavBack),
             HitTarget::NavForward => self.dispatch(Action::NavForward),
-            HitTarget::TabOverflow => self.dispatch(Action::TabsSwitch),
             HitTarget::Tab(idx) => {
                 if let Some(id) = self.tabs.get(idx).cloned() {
                     if dbl && let TabId::File(p) = &id {
                         self.pin_tab(p);
                     }
                     self.activate(id);
+                    self.keep_active_tab_visible();
                     self.focus = Focus::Editor;
                 }
             }

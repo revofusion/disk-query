@@ -202,13 +202,24 @@ fn install_service_for_exact(
         let _ = Command::new("launchctl")
             .args(["bootout", &service_target])
             .output();
-        let out = Command::new("launchctl")
-            .args(["bootstrap", &domain, &plist_path.display().to_string()])
-            .output()
-            .map_err(|e| format!("launchctl bootstrap failed: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("launchctl bootstrap failed: {}", err.trim()));
+        let mut last_err = String::new();
+        let mut ok = false;
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            let out = Command::new("launchctl")
+                .args(["bootstrap", &domain, &plist_path.display().to_string()])
+                .output()
+                .map_err(|e| format!("launchctl bootstrap failed: {e}"))?;
+            if out.status.success() {
+                ok = true;
+                break;
+            }
+            last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        }
+        if !ok {
+            return Err(format!("launchctl bootstrap failed: {last_err}"));
         }
         Ok(format!(
             "installed & running ({label} watching {}, log: {})",

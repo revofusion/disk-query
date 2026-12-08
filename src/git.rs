@@ -1151,74 +1151,167 @@ pub fn git_status(repo_root: &Path, threads: usize, include_untracked: bool) -> 
         }
     });
 
-    // Scan any purely-untracked subdirectories (dirs containing zero tracked files)
+    // Scan any purely-untracked subdirectories (dirs containing zero tracked files) IN PARALLEL!
+    // Matches real `git status`: stops immediately at nested Git repositories (dirs containing `.git`).
     if let Some(ref r) = rules {
+        use crossbeam_deque::{Injector, Steal, Worker};
+        use std::sync::atomic::AtomicUsize;
+
         let tracked_dirs: FxHashSet<&[u8]> = dir_list.iter().map(|(d, _)| *d).collect();
-        let mut stack: Vec<(PathBuf, Vec<u8>)> = extra_untracked_dirs
+        let initial_dirs: Vec<(PathBuf, Vec<u8>)> = extra_untracked_dirs
             .into_inner()
             .unwrap()
             .into_iter()
             .filter(|(_, rel)| !tracked_dirs.contains(rel.as_slice()))
             .collect();
-        let mut scratch = vec![0u8; 64 * 1024];
-        let mut unt_guard = untracked.lock().unwrap();
-        let mut c_rel: Vec<u8> = Vec::with_capacity(256);
-        while let Some((d_abs, d_rel)) = stack.pop() {
-            #[cfg(target_os = "linux")]
-            {
-                use crate::scanner::linux::{open_dir_fd, read_dir_dents_only, statx_at};
-                if let Ok(fd) = open_dir_fd(None, path_bytes(&d_abs).as_ref()) {
-                    let _ = read_dir_dents_only(fd.0, &mut scratch, |name, d_type, _ino| {
-                        c_rel.clear();
-                        c_rel.extend_from_slice(&d_rel);
-                        c_rel.push(b'/');
-                        c_rel.extend_from_slice(name);
-                        let is_dir = if d_type == libc::DT_UNKNOWN {
-                            statx_at(fd.0, name).map(|s| s.0 == KIND_DIR).unwrap_or(false)
-                        } else {
-                            d_type == libc::DT_DIR
-                        };
-                        if r.is_ignored(&c_rel, name, is_dir) {
-                            return;
-                        }
-                        if is_dir {
-                            if !tracked_dirs.contains(c_rel.as_slice()) {
-                                stack.push((
-                                    d_abs.join(bytes_to_os_string(name)),
-                                    c_rel.clone(),
-                                ));
+
+        if !initial_dirs.is_empty() {
+            let injector: Injector<(PathBuf, Vec<u8>)> = Injector::new();
+            let active = AtomicUsize::new(initial_dirs.len());
+            for item in initial_dirs {
+                injector.push(item);
+            }
+            let walk_threads = n_threads.min(active.load(Ordering::Relaxed).max(1)).clamp(1, 12);
+            let workers: Vec<Worker<(PathBuf, Vec<u8>)>> =
+                (0..walk_threads).map(|_| Worker::new_fifo()).collect();
+            let stealers: Vec<_> = workers.iter().map(|w| w.stealer()).collect();
+            let unt_ref = &untracked;
+            let tracked_dirs_ref = &tracked_dirs;
+
+            std::thread::scope(|s| {
+                for worker in workers {
+                    let inj = &injector;
+                    let stealers_ref = &stealers;
+                    let active_ref = &active;
+                    s.spawn(move || {
+                        let mut scratch = vec![0u8; 64 * 1024];
+                        let mut local_unt: Vec<String> = Vec::new();
+                        let mut c_rel: Vec<u8> = Vec::with_capacity(256);
+
+                        loop {
+                            let task = worker
+                                .pop()
+                                .or_else(|| loop {
+                                    match inj.steal_batch_and_pop(&worker) {
+                                        Steal::Success(t) => break Some(t),
+                                        Steal::Retry => continue,
+                                        Steal::Empty => break None,
+                                    }
+                                })
+                                .or_else(|| {
+                                    for st in stealers_ref {
+                                        loop {
+                                            match st.steal() {
+                                                Steal::Success(t) => return Some(t),
+                                                Steal::Retry => continue,
+                                                Steal::Empty => break,
+                                            }
+                                        }
+                                    }
+                                    None
+                                });
+
+                            let Some((d_abs, d_rel)) = task else {
+                                if active_ref.load(Ordering::Acquire) == 0 {
+                                    break;
+                                }
+                                std::thread::yield_now();
+                                continue;
+                            };
+
+                            #[cfg(target_os = "linux")]
+                            {
+                                use crate::scanner::linux::{open_dir_fd, read_dir_dents_only, statx_at};
+                                if let Ok(fd) = open_dir_fd(None, path_bytes(&d_abs).as_ref()) {
+                                    let mut has_dot_git = false;
+                                    let mut child_dirs: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+                                    let mut child_files: Vec<String> = Vec::new();
+                                    let _ = read_dir_dents_only(fd.0, &mut scratch, |name, d_type, _ino| {
+                                        if name == b".git" {
+                                            has_dot_git = true;
+                                            return;
+                                        }
+                                        if has_dot_git {
+                                            return;
+                                        }
+                                        c_rel.clear();
+                                        c_rel.extend_from_slice(&d_rel);
+                                        c_rel.push(b'/');
+                                        c_rel.extend_from_slice(name);
+                                        let is_dir = if d_type == libc::DT_UNKNOWN {
+                                            statx_at(fd.0, name).map(|s| s.0 == KIND_DIR).unwrap_or(false)
+                                        } else {
+                                            d_type == libc::DT_DIR
+                                        };
+                                        if r.is_ignored(&c_rel, name, is_dir) {
+                                            return;
+                                        }
+                                        if is_dir {
+                                            if !tracked_dirs_ref.contains(c_rel.as_slice()) {
+                                                child_dirs.push((
+                                                    d_abs.join(bytes_to_os_string(name)),
+                                                    c_rel.clone(),
+                                                ));
+                                            }
+                                        } else {
+                                            child_files.push(String::from_utf8_lossy(&c_rel).into_owned());
+                                        }
+                                    });
+                                    if has_dot_git {
+                                        let mut s = String::from_utf8_lossy(&d_rel).into_owned();
+                                        s.push('/');
+                                        local_unt.push(s);
+                                    } else {
+                                        local_unt.extend(child_files);
+                                        for cd in child_dirs {
+                                            active_ref.fetch_add(1, Ordering::AcqRel);
+                                            worker.push(cd);
+                                        }
+                                    }
+                                }
                             }
-                        } else {
-                            unt_guard.push(String::from_utf8_lossy(&c_rel).into_owned());
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                if let Ok(ents) = read_dir_entries(&d_abs, &mut scratch) {
+                                    if ents.iter().any(|e| e.name == b".git") {
+                                        let mut s = String::from_utf8_lossy(&d_rel).into_owned();
+                                        s.push('/');
+                                        local_unt.push(s);
+                                    } else {
+                                        for ent in ents {
+                                            c_rel.clear();
+                                            c_rel.extend_from_slice(&d_rel);
+                                            c_rel.push(b'/');
+                                            c_rel.extend_from_slice(&ent.name);
+                                            let is_dir = ent.kind == KIND_DIR;
+                                            if r.is_ignored(&c_rel, &ent.name, is_dir) {
+                                                continue;
+                                            }
+                                            if is_dir {
+                                                if !tracked_dirs_ref.contains(c_rel.as_slice()) {
+                                                    active_ref.fetch_add(1, Ordering::AcqRel);
+                                                    worker.push((
+                                                        d_abs.join(bytes_to_os_string(&ent.name)),
+                                                        c_rel.clone(),
+                                                    ));
+                                                }
+                                            } else {
+                                                local_unt.push(String::from_utf8_lossy(&c_rel).into_owned());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            active_ref.fetch_sub(1, Ordering::AcqRel);
+                        }
+
+                        if !local_unt.is_empty() {
+                            unt_ref.lock().unwrap().extend(local_unt);
                         }
                     });
                 }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                if let Ok(ents) = read_dir_entries(&d_abs, &mut scratch) {
-                    for ent in ents {
-                        c_rel.clear();
-                        c_rel.extend_from_slice(&d_rel);
-                        c_rel.push(b'/');
-                        c_rel.extend_from_slice(&ent.name);
-                        let is_dir = ent.kind == KIND_DIR;
-                        if r.is_ignored(&c_rel, &ent.name, is_dir) {
-                            continue;
-                        }
-                        if is_dir {
-                            if !tracked_dirs.contains(c_rel.as_slice()) {
-                                stack.push((
-                                    d_abs.join(bytes_to_os_string(&ent.name)),
-                                    c_rel.clone(),
-                                ));
-                            }
-                        } else {
-                            unt_guard.push(String::from_utf8_lossy(&c_rel).into_owned());
-                        }
-                    }
-                }
-            }
+            });
         }
     }
 

@@ -27,8 +27,8 @@ use crate::sync::state::{
 };
 use crate::sync::tree::{scan_sync_tree, EntryKind, IgnoreMatcher, MerkleNode, SyncEntry, SyncTree};
 
-const SMALL_BATCH_MAX_FILES: usize = 512;
-const SMALL_BATCH_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const SMALL_BATCH_MAX_FILES: usize = 2048;
+const SMALL_BATCH_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const LARGE_BATCH_MAX_WIRE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -373,7 +373,7 @@ pub fn run_agent_io<R: Read, W: Write>(
                         })
                     })
                     .collect();
-                let (headers, zstd_data, _) = pack_small_batch(&root, &entries, zstd_level)?;
+                let (headers, zstd_data, _, _) = pack_small_batch(&root, &entries, zstd_level)?;
                 write_msg(
                     &mut writer,
                     &RpcMessage::GetSmallBatchResp { headers, zstd_data },
@@ -1109,9 +1109,11 @@ fn run_merkle_and_transfer<R: Read, W: Write>(
     }
 
     // 6. Execute pre-transfer meta ops (mkdirs, symlinks, conflict reflinks).
+    let mut local_mutated = false;
     if !local_meta_ops.is_empty() {
         apply_meta_ops(local_root, &local_meta_ops)?;
         local_meta_ops.clear();
+        local_mutated = true;
     }
     if !remote_meta_ops.is_empty() {
         write_msg(
@@ -1216,9 +1218,10 @@ fn run_merkle_and_transfer<R: Read, W: Write>(
             tx_bytes.fetch_add(wtx, Ordering::Relaxed);
             rx_bytes.fetch_add(wrx, Ordering::Relaxed);
         } else {
+            // Brand-new files <= 16 MiB go straight through fast solid Zstd batches (skipping FastCDC!)
             let (ps, pl): (Vec<SyncEntry>, Vec<SyncEntry>) = push_direct
                 .into_iter()
-                .partition(|f| f.size < SMALL_FILE_THRESHOLD);
+                .partition(|f| f.size <= SMALL_BATCH_MAX_BYTES);
             push_small_batches(
                 local_root,
                 &ps,
@@ -1243,7 +1246,7 @@ fn run_merkle_and_transfer<R: Read, W: Write>(
     } else {
         let (ps, pl): (Vec<SyncEntry>, Vec<SyncEntry>) = push_direct
             .into_iter()
-            .partition(|f| f.size < SMALL_FILE_THRESHOLD);
+            .partition(|f| f.size <= SMALL_BATCH_MAX_BYTES);
         push_small_batches(
             local_root,
             &ps,
@@ -1364,7 +1367,7 @@ fn run_merkle_and_transfer<R: Read, W: Write>(
         } else {
             let (ps, pl): (Vec<SyncEntry>, Vec<SyncEntry>) = pull_direct
                 .into_iter()
-                .partition(|f| f.size < SMALL_FILE_THRESHOLD);
+                .partition(|f| f.size <= SMALL_BATCH_MAX_BYTES);
             pull_small_batches(
                 local_root,
                 &ps,
@@ -1388,7 +1391,7 @@ fn run_merkle_and_transfer<R: Read, W: Write>(
     } else {
         let (ps, pl): (Vec<SyncEntry>, Vec<SyncEntry>) = pull_direct
             .into_iter()
-            .partition(|f| f.size < SMALL_FILE_THRESHOLD);
+            .partition(|f| f.size <= SMALL_BATCH_MAX_BYTES);
         pull_small_batches(
             local_root,
             &ps,
@@ -1449,10 +1452,23 @@ fn run_merkle_and_transfer<R: Read, W: Write>(
         stats.deleted_remote = delete_remote.len() as u64;
     }
 
-    // 11. Refresh & persist 3-way baseline state (re-scan local so hashes + new pulls are recorded).
-    let final_local = scan_sync_tree(local_root, &IgnoreMatcher::load(local_root, &opts.ignore_patterns, opts.include_ds_store), opts.threads)?;
+    // 11. Refresh & persist 3-way baseline state (skip redundant re-scan when local disk wasn't modified!).
+    let final_entries = if local_mutated
+        || stats.pulled_files > 0
+        || stats.deleted_local > 0
+        || stats.reflinked_files > 0
+    {
+        scan_sync_tree(
+            local_root,
+            &IgnoreMatcher::load(local_root, &opts.ignore_patterns, opts.include_ds_store),
+            opts.threads,
+        )?
+        .entries
+    } else {
+        local_tree.entries
+    };
     let prev_entries = std::mem::take(&mut state.entries);
-    for (k, e) in final_local.entries {
+    for (k, e) in final_entries {
         let mut be = BaselineEntry::from(&e);
         if let Some(&h) = updated_hashes.get(&k) {
             be.content_hash = h;
@@ -1514,15 +1530,11 @@ fn flush_push_small<R: Read, W: Write>(
     stats: &mut SyncStats,
     updated_hashes: &mut FxHashMap<String, [u8; 32]>,
 ) -> io::Result<()> {
-    // Record BLAKE3 for future rename dedup (tiny files hash in nanoseconds!).
-    for f in batch {
-        if !updated_hashes.contains_key(&f.rel_path) {
-            if let Ok(h) = hash_file_blake3(&local_root.join(&f.rel_path)) {
-                updated_hashes.insert(f.rel_path.clone(), h);
-            }
-        }
+    // Single-pass parallel read + BLAKE3 hash + solid Zstd compression!
+    let (headers, zstd_data, raw_total, hashes) = pack_small_batch(local_root, batch, zstd_level)?;
+    for (rel_path, h) in hashes {
+        updated_hashes.insert(rel_path, h);
     }
-    let (headers, zstd_data, raw_total) = pack_small_batch(local_root, batch, zstd_level)?;
     let count = headers.len() as u64;
     write_msg(
         writer,

@@ -527,6 +527,7 @@ fn minimal_render_state(theme: Arc<ResolvedTheme>, slot: EditorSlot) -> RenderSt
         tabs: TabStripState {
             tabs: Vec::new(),
             active: None,
+            scroll_x: 0,
             can_back: false,
             can_forward: false,
             markdown: None,

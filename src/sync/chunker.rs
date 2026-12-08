@@ -151,27 +151,43 @@ pub fn create_dir_all_writable(dir: &Path) -> io::Result<()> {
 }
 
 /// Atomically write a file by invoking `write_fn` on a sibling temp file, setting
-/// permissions and nanosecond mtime, and renaming into place.
+/// permissions and nanosecond mtime on the open fd, and renaming into place.
 pub fn atomic_write_file<F>(dest: &Path, mode: u32, mtime_ns: i64, write_fn: F) -> io::Result<()>
 where
     F: FnOnce(&mut File) -> io::Result<()>,
 {
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            create_dir_all_writable(parent)?;
-        }
-    }
     let tmp = temp_path_for(dest);
+    let mut f = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        Ok(f) => f,
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || e.kind() == io::ErrorKind::PermissionDenied =>
+        {
+            if let Some(parent) = dest.parent() {
+                if !parent.as_os_str().is_empty() {
+                    create_dir_all_writable(parent)?;
+                }
+            }
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e2| {
+                    io::Error::new(e2.kind(), format!("create {}: {e2}", tmp.display()))
+                })?
+        }
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("create {}: {e}", tmp.display()),
+            ))
+        }
+    };
     let res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| io::Error::new(e.kind(), format!("create {}: {e}", tmp.display())))?;
         write_fn(&mut f)?;
         f.flush()?;
+        set_fd_mode_and_mtime(&f, mode, mtime_ns);
         drop(f);
-        set_mode_and_mtime(&tmp, mode, mtime_ns)?;
         if let Err(e) = fs::rename(&tmp, dest) {
             if e.kind() == io::ErrorKind::PermissionDenied {
                 ensure_writable(dest);
@@ -194,6 +210,117 @@ where
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+/// High-speed file writer for unpacked small-file batches:
+/// - For brand-new files (`O_CREAT | O_EXCL`), writes directly with `open` + `write_all` +
+///   `fchmod`/`futimens` (3 syscalls total, zero temp file or rename lock!).
+/// - If the destination already exists (`AlreadyExists`), automatically falls back to
+///   `atomic_write_file` for 100% crash-safe atomic replacement.
+pub fn fast_write_file_bytes(
+    dest: &Path,
+    data: &[u8],
+    mode: u32,
+    mtime_ns: i64,
+) -> io::Result<()> {
+    let open_new = |p: &Path| -> io::Result<File> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let perm = mode & 0o777;
+            if perm != 0 {
+                opts.mode(perm);
+            }
+        }
+        opts.open(p)
+    };
+
+    let f_res = match open_new(dest) {
+        Ok(f) => Ok(f),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return atomic_write_file(dest, mode, mtime_ns, |out| out.write_all(data));
+        }
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || e.kind() == io::ErrorKind::PermissionDenied =>
+        {
+            if let Some(parent) = dest.parent() {
+                if !parent.as_os_str().is_empty() {
+                    create_dir_all_writable(parent)?;
+                }
+            }
+            match open_new(dest) {
+                Ok(f) => Ok(f),
+                Err(e2) if e2.kind() == io::ErrorKind::AlreadyExists => {
+                    return atomic_write_file(dest, mode, mtime_ns, |out| out.write_all(data));
+                }
+                Err(e2) => Err(e2),
+            }
+        }
+        Err(e) => Err(e),
+    };
+
+    let mut f = f_res?;
+    if let Err(e) = (|| -> io::Result<()> {
+        if !data.is_empty() {
+            f.write_all(data)?;
+        }
+        set_fd_mode_and_mtime(&f, mode, mtime_ns);
+        Ok(())
+    })() {
+        drop(f);
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Apply POSIX permissions and nanosecond mtime directly on an open file descriptor
+/// (`fchmod` + `futimens` — zero path lookups!).
+#[inline]
+pub fn set_fd_mode_and_mtime(file: &File, mode: u32, mtime_ns: i64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        let perm_bits = mode & 0o7777;
+        if perm_bits != 0 {
+            // SAFETY: valid open file descriptor.
+            unsafe {
+                libc::fchmod(fd, perm_bits as libc::mode_t);
+            }
+        }
+        if mtime_ns > 0 {
+            let secs = mtime_ns.div_euclid(1_000_000_000) as libc::time_t;
+            let nsecs = mtime_ns.rem_euclid(1_000_000_000) as libc::c_long;
+            let times = [
+                libc::timespec {
+                    tv_sec: secs,
+                    tv_nsec: nsecs,
+                },
+                libc::timespec {
+                    tv_sec: secs,
+                    tv_nsec: nsecs,
+                },
+            ];
+            // SAFETY: valid open file descriptor and initialized timespec[2].
+            unsafe {
+                libc::futimens(fd, times.as_ptr());
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = mode;
+        if mtime_ns > 0 {
+            let secs = mtime_ns.div_euclid(1_000_000_000) as u64;
+            let nsecs = mtime_ns.rem_euclid(1_000_000_000) as u32;
+            let st = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsecs);
+            let _ = file.set_modified(st);
+        }
+    }
 }
 
 /// Zero-copy clone (`clonefile` on macOS APFS, `FICLONE` on Linux Btrfs/XFS) with

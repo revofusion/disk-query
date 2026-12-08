@@ -1,6 +1,6 @@
 [package]
 name = "disk-query"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 description = "Disk Query (dq) — fast full-disk & Git file tree indexer with instant queries, fuzzy search, content grep, and snapshot diffs"
 

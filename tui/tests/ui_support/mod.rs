@@ -130,6 +130,7 @@ pub fn base_state(dark: bool) -> RenderState {
         tabs: TabStripState {
             tabs: vec![tab("kbd.tsx"), tab("README.md"), tab("fetching.ts")],
             active: Some(2),
+            scroll_x: 0,
             can_back: true,
             can_forward: false,
             markdown: None,

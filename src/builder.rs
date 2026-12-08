@@ -241,18 +241,52 @@ pub fn build_and_write_index(
     // Only non-empty directories need BFS expansion (skips ~90% leaf files, cutting queue memory ~10x).
     let mut emit_queue: Vec<(u32, u32)> = Vec::with_capacity(est_dirs);
 
-    let mut meta_writer = BufWriter::with_capacity(256 * 1024, File::create(&tmp_meta)?);
-    let mut fmask_writer = BufWriter::with_capacity(256 * 1024, File::create(&tmp_fmask)?);
-    let mut names_writer = BufWriter::with_capacity(256 * 1024, File::create(&tmp_names)?);
+    // Fast in-memory path for small-to-medium indexes (<= 500k nodes, ~16 MB RAM):
+    // skips `tmp_names` disk round-trip & `io::copy`, and writes `.dqi`, `.meta`, `.fmask` in parallel!
+    let in_memory_fast = reachable_n <= 500_000;
+    let mut mem_names: Vec<u8> = if in_memory_fast {
+        Vec::with_capacity(reachable_n * 20)
+    } else {
+        Vec::new()
+    };
+    let mut mem_meta: Vec<MetaRecord> = if in_memory_fast {
+        Vec::with_capacity(reachable_n)
+    } else {
+        Vec::new()
+    };
+    let mut mem_fmask: Vec<u64> = if in_memory_fast {
+        Vec::with_capacity(reachable_n)
+    } else {
+        Vec::new()
+    };
+
+    let mut meta_writer: Option<BufWriter<File>> = if in_memory_fast {
+        None
+    } else {
+        Some(BufWriter::with_capacity(256 * 1024, File::create(&tmp_meta)?))
+    };
+    let mut fmask_writer: Option<BufWriter<File>> = if in_memory_fast {
+        None
+    } else {
+        Some(BufWriter::with_capacity(256 * 1024, File::create(&tmp_fmask)?))
+    };
+    let mut names_writer: Option<BufWriter<File>> = if in_memory_fast {
+        None
+    } else {
+        Some(BufWriter::with_capacity(256 * 1024, File::create(&tmp_names)?))
+    };
     let mut names_len: u64 = 0;
 
     let push_node = |temp_id: usize,
                      final_parent: u32,
                      final_nodes: &mut Vec<NodeRecord>,
                      final_dirs: &mut Vec<DirRecord>,
-                     meta_writer: &mut BufWriter<File>,
-                     fmask_writer: &mut BufWriter<File>,
-                     names_writer: &mut BufWriter<File>,
+                     meta_writer: &mut Option<BufWriter<File>>,
+                     fmask_writer: &mut Option<BufWriter<File>>,
+                     names_writer: &mut Option<BufWriter<File>>,
+                     mem_names: &mut Vec<u8>,
+                     mem_meta: &mut Vec<MetaRecord>,
+                     mem_fmask: &mut Vec<u64>,
                      names_len: &mut u64|
      -> io::Result<u32> {
         let w = owner_worker[temp_id] as usize;
@@ -264,8 +298,13 @@ pub fn build_and_write_index(
         let src_start = rn.name_offset as usize;
         let src_end = src_start + rn.name_len as usize;
         let name_bytes = &slab.names[src_start..src_end];
-        names_writer.write_all(name_bytes)?;
-        names_writer.write_all(&[0u8])?;
+        if let Some(nw) = names_writer.as_mut() {
+            nw.write_all(name_bytes)?;
+            nw.write_all(&[0u8])?;
+        } else {
+            mem_names.extend_from_slice(name_bytes);
+            mem_names.push(0u8);
+        }
         *names_len += (name_bytes.len() + 1) as u64;
 
         let kind = rn.flags & FLAG_KIND_MASK;
@@ -296,16 +335,25 @@ pub fn build_and_write_index(
             inode: rn.inode,
             dev: rn.dev,
         };
-        let mr_bytes = unsafe {
-            slice::from_raw_parts(
-                &mr as *const MetaRecord as *const u8,
-                std::mem::size_of::<MetaRecord>(),
-            )
-        };
-        meta_writer.write_all(mr_bytes)?;
-
         let mask = char_mask_v2(name_bytes, kind == KIND_FILE);
-        fmask_writer.write_all(&mask.to_ne_bytes())?;
+
+        if let Some(mw) = meta_writer.as_mut() {
+            let mr_bytes = unsafe {
+                slice::from_raw_parts(
+                    &mr as *const MetaRecord as *const u8,
+                    std::mem::size_of::<MetaRecord>(),
+                )
+            };
+            mw.write_all(mr_bytes)?;
+        } else {
+            mem_meta.push(mr);
+        }
+
+        if let Some(fw) = fmask_writer.as_mut() {
+            fw.write_all(&mask.to_ne_bytes())?;
+        } else {
+            mem_fmask.push(mask);
+        }
 
         Ok(fid)
     };
@@ -318,6 +366,9 @@ pub fn build_and_write_index(
         &mut meta_writer,
         &mut fmask_writer,
         &mut names_writer,
+        &mut mem_names,
+        &mut mem_meta,
+        &mut mem_fmask,
         &mut names_len,
     )?;
     emit_queue.push((0, root_fid));
@@ -345,6 +396,9 @@ pub fn build_and_write_index(
                     &mut meta_writer,
                     &mut fmask_writer,
                     &mut names_writer,
+                    &mut mem_names,
+                    &mut mem_meta,
+                    &mut mem_fmask,
                     &mut names_len,
                 )?;
                 if csr_start[c_temp as usize + 1] > csr_start[c_temp as usize] {
@@ -354,12 +408,15 @@ pub fn build_and_write_index(
         }
     }
 
-    meta_writer.flush()?;
-    drop(meta_writer);
-    fmask_writer.flush()?;
-    drop(fmask_writer);
-    names_writer.flush()?;
-    drop(names_writer);
+    if let Some(mut mw) = meta_writer {
+        mw.flush()?;
+    }
+    if let Some(mut fw) = fmask_writer {
+        fw.flush()?;
+    }
+    if let Some(mut nw) = names_writer {
+        nw.flush()?;
+    }
 
     // Free temporary build arrays (~1 GB on 24M nodes) before assembling main `.dqi`.
     drop(emit_queue);
@@ -418,43 +475,103 @@ pub fn build_and_write_index(
         _reserved: [0; 2],
     };
 
-    {
-        let mut f = File::create(&tmp_main)?;
-        let mut preamble = Vec::with_capacity(nodes_offset as usize);
-        let header_bytes = unsafe {
-            slice::from_raw_parts(
-                &header as *const FileHeader as *const u8,
-                std::mem::size_of::<FileHeader>(),
-            )
-        };
-        preamble.extend_from_slice(header_bytes);
-        preamble.extend_from_slice(root_bytes);
-        preamble.resize(nodes_offset as usize, 0);
-        f.write_all(&preamble)?;
+    if in_memory_fast {
+        std::thread::scope(|s| -> io::Result<()> {
+            let h_meta = s.spawn(|| -> io::Result<()> {
+                let mut f = File::create(&tmp_meta)?;
+                let b = unsafe {
+                    slice::from_raw_parts(
+                        mem_meta.as_ptr() as *const u8,
+                        mem_meta.len() * std::mem::size_of::<MetaRecord>(),
+                    )
+                };
+                f.write_all(b)
+            });
+            let h_fmask = s.spawn(|| -> io::Result<()> {
+                let mut f = File::create(&tmp_fmask)?;
+                let b = unsafe {
+                    slice::from_raw_parts(
+                        mem_fmask.as_ptr() as *const u8,
+                        mem_fmask.len() * std::mem::size_of::<u64>(),
+                    )
+                };
+                f.write_all(b)
+            });
 
-        let nodes_bytes = unsafe {
-            slice::from_raw_parts(
-                final_nodes.as_ptr() as *const u8,
-                final_nodes.len() * std::mem::size_of::<NodeRecord>(),
-            )
-        };
-        f.write_all(nodes_bytes)?;
-        write_pad(&mut f, dirs_offset - (nodes_offset + nodes_bytes_len))?;
+            let mut f = File::create(&tmp_main)?;
+            let mut preamble = Vec::with_capacity(nodes_offset as usize);
+            let header_bytes = unsafe {
+                slice::from_raw_parts(
+                    &header as *const FileHeader as *const u8,
+                    std::mem::size_of::<FileHeader>(),
+                )
+            };
+            preamble.extend_from_slice(header_bytes);
+            preamble.extend_from_slice(root_bytes);
+            preamble.resize(nodes_offset as usize, 0);
+            f.write_all(&preamble)?;
 
-        let dirs_bytes = unsafe {
-            slice::from_raw_parts(
-                final_dirs.as_ptr() as *const u8,
-                final_dirs.len() * std::mem::size_of::<DirRecord>(),
-            )
-        };
-        f.write_all(dirs_bytes)?;
-        write_pad(&mut f, names_offset - (dirs_offset + dirs_bytes_len))?;
+            let nodes_bytes = unsafe {
+                slice::from_raw_parts(
+                    final_nodes.as_ptr() as *const u8,
+                    final_nodes.len() * std::mem::size_of::<NodeRecord>(),
+                )
+            };
+            f.write_all(nodes_bytes)?;
+            write_pad(&mut f, dirs_offset - (nodes_offset + nodes_bytes_len))?;
 
-        let mut names_reader = File::open(&tmp_names)?;
-        io::copy(&mut names_reader, &mut f)?;
+            let dirs_bytes = unsafe {
+                slice::from_raw_parts(
+                    final_dirs.as_ptr() as *const u8,
+                    final_dirs.len() * std::mem::size_of::<DirRecord>(),
+                )
+            };
+            f.write_all(dirs_bytes)?;
+            write_pad(&mut f, names_offset - (dirs_offset + dirs_bytes_len))?;
+            f.write_all(&mem_names)?;
+
+            h_meta.join().unwrap()?;
+            h_fmask.join().unwrap()?;
+            Ok(())
+        })?;
+    } else {
+        {
+            let mut f = File::create(&tmp_main)?;
+            let mut preamble = Vec::with_capacity(nodes_offset as usize);
+            let header_bytes = unsafe {
+                slice::from_raw_parts(
+                    &header as *const FileHeader as *const u8,
+                    std::mem::size_of::<FileHeader>(),
+                )
+            };
+            preamble.extend_from_slice(header_bytes);
+            preamble.extend_from_slice(root_bytes);
+            preamble.resize(nodes_offset as usize, 0);
+            f.write_all(&preamble)?;
+
+            let nodes_bytes = unsafe {
+                slice::from_raw_parts(
+                    final_nodes.as_ptr() as *const u8,
+                    final_nodes.len() * std::mem::size_of::<NodeRecord>(),
+                )
+            };
+            f.write_all(nodes_bytes)?;
+            write_pad(&mut f, dirs_offset - (nodes_offset + nodes_bytes_len))?;
+
+            let dirs_bytes = unsafe {
+                slice::from_raw_parts(
+                    final_dirs.as_ptr() as *const u8,
+                    final_dirs.len() * std::mem::size_of::<DirRecord>(),
+                )
+            };
+            f.write_all(dirs_bytes)?;
+            write_pad(&mut f, names_offset - (dirs_offset + dirs_bytes_len))?;
+
+            let mut names_reader = File::open(&tmp_names)?;
+            io::copy(&mut names_reader, &mut f)?;
+        }
+        let _ = std::fs::remove_file(&tmp_names);
     }
-
-    let _ = std::fs::remove_file(&tmp_names);
     std::fs::rename(&tmp_meta, &meta_path)?;
     std::fs::rename(&tmp_fmask, &fmask_path)?;
     std::fs::rename(&tmp_main, out_path)?;
