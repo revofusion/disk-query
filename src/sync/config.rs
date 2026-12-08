@@ -328,6 +328,7 @@ impl SyncSupervisor {
 // Background Service Install / Uninstall / Status (unified with `dq service`)
 // ═══════════════════════════════════════════════════════════════════════════
 
+#[cfg(target_os = "macos")]
 const MACOS_SYNC_LABEL: &str = "io.revofusion.dq.sync";
 
 /// Unifies background sync into the single shared `dq service` (`dq watch`) daemon:

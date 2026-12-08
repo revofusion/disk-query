@@ -2206,19 +2206,13 @@ impl NativeDirtyWatcher {
         #[cfg(target_os = "linux")]
         {
             let stop = Arc::new(AtomicBool::new(false));
-            let p_clone = Arc::clone(&pending);
-            let s_clone = Arc::clone(&stop);
-            let root_buf = root.to_path_buf();
-            std::thread::spawn(move || {
-                if let Ok(mut w) = crate::watch::linux_watch::LinuxWatcher::new(&root_buf) {
-                    while !s_clone.load(Ordering::Relaxed) {
-                        let evs = w.poll_events(Duration::from_millis(250));
-                        if !evs.is_empty() {
-                            p_clone.lock().unwrap().extend(evs);
-                        }
-                    }
-                }
-            });
+            // Best-effort whole-filesystem fanotify watcher (requires CAP_SYS_ADMIN);
+            // when unprivileged, sync still runs cleanly on periodic poll cycles.
+            let _ = crate::watch::linux_watch::try_start_fanotify(
+                root,
+                Arc::clone(&pending),
+                Arc::clone(&stop),
+            );
             Ok(Self {
                 pending,
                 _stop: stop,
@@ -2261,5 +2255,12 @@ impl NativeDirtyWatcher {
             }
             std::thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())));
         }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for NativeDirtyWatcher {
+    fn drop(&mut self) {
+        self._stop.store(true, Ordering::Relaxed);
     }
 }
