@@ -92,7 +92,7 @@ pub fn build_commands(
             "Find",
             vec![
                 leaf("In current file", Action::FindFile, Some("Ctrl+F"), &ov),
-                leaf("In project", Action::FindProject, None, &ov),
+                leaf("In project", Action::FindProject, Some("Ctrl+R"), &ov),
                 leaf("Replace in current file", Action::FindReplace, Some("Ctrl+F then Tab"), &ov),
                 leaf("Replace in project", Action::FindReplaceProject, None, &ov),
             ],
