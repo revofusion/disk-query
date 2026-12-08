@@ -826,11 +826,51 @@ impl App {
 
     // ── List filtering & live preview ──
 
+    /// When browsing a Proxmox LXC container hosted on a remote Proxmox server (e.g.
+    /// `pv1` with `self.root = /nvme/guests/subvol-403-disk-0`), return the container's
+    /// host-side mountpoint prefix so container-relative paths like `/tmp/foo.md` resolve
+    /// inside the container instead of on the Proxmox host.
+    pub(crate) fn active_container_mountpoint(&self) -> Option<String> {
+        if !self.is_remote() {
+            return None;
+        }
+        if let Some(s) = self.active_server()
+            && let Some(mp) = s
+                .containers
+                .iter()
+                .filter_map(|c| c.mountpoint.as_deref())
+                .filter(|mp| !mp.is_empty() && self.root.starts_with(mp))
+                .max_by_key(|mp| mp.len())
+        {
+            return Some(mp.trim_end_matches('/').to_string());
+        }
+        // Fallback if container metadata isn't populated yet: match `.../subvol-<id>-disk-<n>`.
+        let root_str = normalize_slashes(&self.root.to_string_lossy());
+        let mut prefix = String::new();
+        for comp in root_str.split('/').filter(|c| !c.is_empty()) {
+            prefix.push('/');
+            prefix.push_str(comp);
+            if let Some(rest) = comp.strip_prefix("subvol-")
+                && let Some((id_part, disk_part)) = rest.split_once("-disk-")
+                && !id_part.is_empty()
+                && id_part.bytes().all(|b| b.is_ascii_digit())
+                && !disk_part.is_empty()
+                && disk_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Some(prefix);
+            }
+        }
+        None
+    }
+
     pub(crate) fn active_home_dir(&self) -> Option<PathBuf> {
         if let Some(h) = &self.home_override {
             return Some(h.clone());
         }
         if self.is_remote() {
+            if let Some(mp) = self.active_container_mountpoint() {
+                return Some(PathBuf::from(mp).join("root"));
+            }
             if let Some(entry) = self.servers.entries.iter().find(|e| e.id == self.servers.active_id)
                 && !entry.root.is_empty()
                 && entry.root != "~"
@@ -872,6 +912,37 @@ impl App {
             let trimmed = expanded.trim_end_matches('/');
             if trimmed.is_empty() {
                 return (Vec::new(), Vec::new());
+            }
+            let container_mp = self.active_container_mountpoint();
+            if let Some(mp) = container_mp
+                && expanded.starts_with('/')
+                && !expanded.starts_with(&mp)
+            {
+                let ct_path = PathBuf::from(format!("{mp}/{}", expanded.trim_start_matches('/')));
+                let host_path = PathBuf::from(expanded);
+                let ct_entry = ListEntry {
+                    item: ListItem {
+                        label: expanded.to_string(),
+                        detail: String::new(),
+                        hint: "container".into(),
+                        checked: self.active_path() == Some(&ct_path),
+                        has_children: false,
+                        matched: Vec::new(),
+                    },
+                    payload: Payload::Path(ct_path),
+                };
+                let host_entry = ListEntry {
+                    item: ListItem {
+                        label: shorten_with_home(&host_path, home),
+                        detail: String::new(),
+                        hint: "host".into(),
+                        checked: self.active_path() == Some(&host_path),
+                        has_children: false,
+                        matched: Vec::new(),
+                    },
+                    payload: Payload::Path(host_path),
+                };
+                return (vec![ct_entry, host_entry], vec![(0, Vec::new()), (1, Vec::new())]);
             }
             let target = PathBuf::from(expanded);
             let label = shorten_with_home(&target, home);
@@ -1049,7 +1120,15 @@ impl App {
             };
             let home = self.active_home_dir();
             if let Some(expanded) = expand_file_search_query(&raw_q, home.as_deref()) {
-                if let Some(rel_q) = strip_root_prefix(&expanded, &self.root) {
+                let effective_expanded = if let Some(mp) = self.active_container_mountpoint()
+                    && expanded.starts_with('/')
+                    && !expanded.starts_with(&mp)
+                {
+                    format!("{mp}/{}", expanded.trim_start_matches('/'))
+                } else {
+                    expanded.clone()
+                };
+                if let Some(rel_q) = strip_root_prefix(&effective_expanded, &self.root) {
                     let need_restore = matches!(
                         self.overlays.last(),
                         Some(Overlay::List(l)) if l.external_entries
@@ -1065,7 +1144,7 @@ impl App {
                         Self::filter_file_entries_with_query(list, &rel_q);
                         // If the user typed an explicit `~` or `/` path to an existing subdir
                         // inside `self.root`, surface that folder as a clickable/enterable entry too!
-                        let exp_path = PathBuf::from(&expanded);
+                        let exp_path = PathBuf::from(&effective_expanded);
                         if !is_remote && !rel_q.is_empty() && exp_path.is_dir() && exp_path != self.root {
                             let mut lbl = rel_q.trim_end_matches('/').to_string();
                             lbl.push('/');
@@ -1088,7 +1167,7 @@ impl App {
                     } else {
                         false
                     };
-                    if !matched_inside && !self.is_remote() {
+                    if !matched_inside {
                         let (entries, filtered) = self.browse_external_path(&expanded, &raw_q, home.as_deref());
                         if !entries.is_empty()
                             && let Some(Overlay::List(list)) = self.overlays.last_mut()
