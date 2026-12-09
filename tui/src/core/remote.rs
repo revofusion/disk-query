@@ -625,13 +625,62 @@ pub(crate) fn parse_read_output(stdout: &[u8]) -> Result<LoadedText, ReadError> 
     Ok(LoadedText { text, encoding, mtime })
 }
 
+/// Parse a Proxmox LXC subvolume host path like
+/// `/nvme/guests/subvol-503-disk-0/root/.gemini/...` into `(503, "/root/.gemini/...")`.
+/// Used as a transparent fallback (`nsenter -t <ct_pid> -m -r`) when a path inside a
+/// Proxmox LXC container traverses a container-internal bind mount (`mp0`/`mp1`/`mp2`),
+/// `tmpfs`, or absolute symlink (e.g. `brain -> /var/lib/agy-workspace/brain`).
+pub(crate) fn parse_lxc_subvol_path(path: &Path) -> Option<(u32, String)> {
+    let raw = path.to_string_lossy();
+    let norm = raw.replace('\\', "/");
+    let mut parts = norm.split('/').filter(|s| !s.is_empty());
+    while let Some(comp) = parts.next() {
+        if let Some(rest) = comp.strip_prefix("subvol-")
+            && let Some((id_part, disk_part)) = rest.split_once("-disk-")
+            && !id_part.is_empty()
+            && !disk_part.is_empty()
+            && disk_part.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(vmid) = id_part.parse::<u32>()
+        {
+            let tail: Vec<&str> = parts.collect();
+            let inner = if tail.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", tail.join("/"))
+            };
+            return Some((vmid, inner));
+        }
+    }
+    None
+}
+
 /// Read a remote text file (enforcing binary & `MAX_FILE_BYTES` guards, stripping BOM,
 /// normalizing CRLF → LF into `LoadedText`).
 pub fn read_text_file(host: &str, path: &Path) -> Result<LoadedText, ReadError> {
     let qpath = sh_path(path);
     let max = MAX_FILE_BYTES;
+    let lxc_fallback = match parse_lxc_subvol_path(path) {
+        Some((vmid, inner)) => {
+            let qinner = sh_quote(&inner);
+            format!(
+                "if [ ! -e \"$p\" ]; then \
+                   ctpid=$(lxc-info -n {vmid} -pH 2>/dev/null || true); \
+                   if [ -n \"$ctpid\" ] && [ \"$ctpid\" -gt 0 ] 2>/dev/null; then \
+                     exec nsenter -t \"$ctpid\" -m -r -- sh -c \
+                       'ip=\"$1\"; [ -e \"$ip\" ] || exit 44; [ -d \"$ip\" ] && exit 45; \
+                        sz=$(stat -c %s \"$ip\" 2>/dev/null || wc -c < \"$ip\"); sz=$(echo \"$sz\" | tr -d \" \"); \
+                        if [ \"$sz\" -gt {max} ] 2>/dev/null; then printf \"%s\\n\" \"$sz\" >&2; exit 46; fi; \
+                        mt=$(stat -c %Y \"$ip\" 2>/dev/null || echo 0); \
+                        printf \"MTIME:%s000\\n\" \"$mt\"; cat -- \"$ip\"' _ {qinner}; \
+                   fi; \
+                 fi; "
+            )
+        }
+        None => String::new(),
+    };
     let script = format!(
         "p={qpath}; \
+         {lxc_fallback}\
          [ -e \"$p\" ] || exit 44; \
          [ -d \"$p\" ] && exit 45; \
          sz=$(stat -c %s \"$p\" 2>/dev/null || stat -f %z \"$p\" 2>/dev/null || wc -c < \"$p\"); \
@@ -662,9 +711,33 @@ pub fn read_text_file(host: &str, path: &Path) -> Result<LoadedText, ReadError> 
 pub fn write_text_file(host: &str, path: &Path, text: &str, enc: TextEncoding) -> io::Result<u64> {
     let encoded = encode_text(text, enc);
     let qpath = sh_path(path);
+    let lxc_fallback = match parse_lxc_subvol_path(path) {
+        Some((vmid, inner)) => {
+            let qinner = sh_quote(&inner);
+            format!(
+                "if [ ! -e \"$p\" ] && [ ! -d \"$(dirname \"$p\")\" ]; then \
+                   ctpid=$(lxc-info -n {vmid} -pH 2>/dev/null || true); \
+                   if [ -n \"$ctpid\" ] && [ \"$ctpid\" -gt 0 ] 2>/dev/null; then \
+                     exec nsenter -t \"$ctpid\" -m -r -- sh -c \
+                       'ip=\"$1\"; \
+                        if [ -L \"$ip\" ]; then t=$(readlink -f \"$ip\" 2>/dev/null || true); [ -n \"$t\" ] && ip=\"$t\"; fi; \
+                        d=$(dirname \"$ip\"); b=$(basename \"$ip\"); mkdir -p \"$d\" || exit 1; \
+                        tmp=\"$d/.$b.$$.tmp\"; \
+                        if cat > \"$tmp\"; then \
+                          if [ -e \"$ip\" ]; then chmod --reference=\"$ip\" \"$tmp\" 2>/dev/null || true; fi; \
+                          mv -f \"$tmp\" \"$ip\" || {{ rm -f \"$tmp\"; exit 1; }}; \
+                          mt=$(stat -c %Y \"$ip\" 2>/dev/null || echo 0); printf \"%s000\\n\" \"$mt\"; \
+                        else rm -f \"$tmp\"; exit 1; fi' _ {qinner}; \
+                   fi; \
+                 fi; "
+            )
+        }
+        None => String::new(),
+    };
     // Write through a symlink to its target (matches local `fs::write_text_file`).
     let script = format!(
         "p={qpath}; \
+         {lxc_fallback}\
          if [ -L \"$p\" ]; then \
            t=$(readlink -f \"$p\" 2>/dev/null || realpath \"$p\" 2>/dev/null || true); \
            [ -n \"$t\" ] && p=\"$t\"; \
@@ -1234,5 +1307,23 @@ d\t1\t-\tlinkdir
         assert_eq!(nodes.len(), 2);
         assert!(nodes[0].is_dir && nodes[0].name == "sub");
         assert!(!nodes[1].is_dir && nodes[1].name == "hello.txt" && nodes[1].size_bytes == Some(42));
+    }
+
+    #[test]
+    fn parse_lxc_subvol_path_extracts_vmid_and_inner_path() {
+        assert_eq!(
+            parse_lxc_subvol_path(Path::new(
+                "/nvme/guests/subvol-503-disk-0/root/.gemini/antigravity-cli/brain/123be5aa/arch.md"
+            )),
+            Some((
+                503,
+                "/root/.gemini/antigravity-cli/brain/123be5aa/arch.md".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_lxc_subvol_path(Path::new("/nvme/guests/subvol-403-disk-0")),
+            Some((403, "/".to_string()))
+        );
+        assert_eq!(parse_lxc_subvol_path(Path::new("/home/orca/aeneas")), None);
     }
 }

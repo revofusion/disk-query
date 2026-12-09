@@ -869,6 +869,14 @@ impl App {
         }
         if self.is_remote() {
             if let Some(mp) = self.active_container_mountpoint() {
+                let root_norm = normalize_slashes(&self.root.to_string_lossy());
+                if let Some(after_mp) = root_norm.strip_prefix(&mp)
+                    && let Some(after_home) = after_mp.strip_prefix("/home/")
+                    && let Some(user) = after_home.split('/').next()
+                    && !user.is_empty()
+                {
+                    return Some(PathBuf::from(&mp).join("home").join(user));
+                }
                 return Some(PathBuf::from(mp).join("root"));
             }
             if let Some(entry) = self.servers.entries.iter().find(|e| e.id == self.servers.active_id)
