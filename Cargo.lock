@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "disk-query"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "blake3",
  "clap",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "dq-tui"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

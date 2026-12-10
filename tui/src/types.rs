@@ -1703,8 +1703,9 @@ pub enum BgMessage {
     FileList { request: u64, files: Vec<String> },
     /// Incremental project-search batch; `done` on the last one.
     SearchResults { request: u64, groups: Vec<SearchFileGroup>, done: bool },
-    /// Watcher burst. `git_history`: `.git/HEAD` or `.git/refs` moved (ahead/behind may change).
-    FsChanged { paths: Vec<PathBuf>, git_history: bool },
+    /// Watcher burst under the root. `git_history`: `.git/HEAD` or `.git/refs` moved
+    /// (ahead/behind may change).
+    FsChanged { git_history: bool },
     /// `review.json` changed on disk (another writer — e.g. an agent).
     ReviewChanged,
     /// Bulk copy/move/delete progress.

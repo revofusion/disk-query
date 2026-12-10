@@ -723,8 +723,10 @@ fn apply_pattern_overlay(
 
     // Collect per-line pattern spans: (line, char_start, char_end, group_idx)
     let mut per_line: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); raw_lines.len()];
+    // One column cursor per line: a pattern's matches arrive left to right.
+    let mut cols: Vec<CharCols> = raw_lines.iter().map(|l| CharCols::new(l)).collect();
 
-    let push_match = |m_start: usize, m_end: usize, pat_idx: usize, per_line: &mut [Vec<(usize, usize, usize)>]| {
+    let mut push_match = |m_start: usize, m_end: usize, pat_idx: usize, per_line: &mut [Vec<(usize, usize, usize)>]| {
         if m_end <= m_start {
             return;
         }
@@ -735,15 +737,14 @@ fn apply_pattern_overlay(
             .min(raw_lines.len().saturating_sub(1));
         for line_idx in first_line..=last_line {
             let ls = line_starts[line_idx];
-            let line = raw_lines[line_idx];
-            let le = ls + line.len();
+            let le = ls + raw_lines[line_idx].len();
             let b_start = m_start.max(ls) - ls;
             let b_end = m_end.min(le) - ls;
             if b_end <= b_start {
                 continue;
             }
-            let c_start = byte_to_char_col(line, b_start);
-            let c_end = byte_to_char_col(line, b_end);
+            let c_start = cols[line_idx].at(b_start);
+            let c_end = cols[line_idx].at(b_end);
             if c_end > c_start {
                 per_line[line_idx].push((c_start, c_end, pat_idx));
             }
@@ -1194,24 +1195,21 @@ impl InnerFenceState {
 struct LineBuf<'a> {
     s: &'a str,
     b: &'a [u8],
-    ascii: bool,
+    cols: CharCols<'a>,
     spans: Vec<HighlightSpan>,
 }
 
 impl<'a> LineBuf<'a> {
     fn new(s: &'a str) -> Self {
-        LineBuf { s, b: s.as_bytes(), ascii: s.is_ascii(), spans: Vec::new() }
+        LineBuf { s, b: s.as_bytes(), cols: CharCols::new(s), spans: Vec::new() }
     }
 
     fn push(&mut self, b_start: usize, b_end: usize, group: &'static str) {
         if b_end <= b_start {
             return;
         }
-        let (start, end) = if self.ascii {
-            (b_start, b_end)
-        } else {
-            (byte_to_char_col(self.s, b_start), byte_to_char_col(self.s, b_end))
-        };
+        let start = self.cols.at(b_start);
+        let end = self.cols.at(b_end);
         if end <= start {
             return;
         }
@@ -1231,21 +1229,43 @@ impl<'a> LineBuf<'a> {
     }
 }
 
-fn char_len(s: &str) -> usize {
-    if s.is_ascii() { s.len() } else { s.chars().count() }
+/// Byte offset → char column within one line. Lexers convert offsets left to right, so each
+/// conversion counts only the chars between the previous offset and this one: a whole line
+/// costs O(len). Counting from the line start every time made a long non-ASCII line
+/// quadratic (a 12 MB one-line JSON froze the editor for minutes).
+struct CharCols<'a> {
+    s: &'a str,
+    ascii: bool,
+    byte: usize,
+    col: usize,
 }
 
-fn byte_to_char_col(s: &str, byte_idx: usize) -> usize {
-    if s.is_ascii() {
-        return byte_idx.min(s.len());
+impl<'a> CharCols<'a> {
+    fn new(s: &'a str) -> Self {
+        CharCols { s, ascii: s.is_ascii(), byte: 0, col: 0 }
     }
-    let clamped = byte_idx.min(s.len());
-    // Ensure we slice at a valid UTF-8 char boundary.
-    let mut b = clamped;
-    while b > 0 && !s.is_char_boundary(b) {
-        b -= 1;
+
+    /// Char column of `byte`, clamped to the line and rounded down to a char boundary.
+    fn at(&mut self, byte: usize) -> usize {
+        let mut b = byte.min(self.s.len());
+        if self.ascii {
+            return b;
+        }
+        while !self.s.is_char_boundary(b) {
+            b -= 1;
+        }
+        if b >= self.byte {
+            self.col += self.s[self.byte..b].chars().count();
+        } else {
+            self.col -= self.s[b..self.byte].chars().count();
+        }
+        self.byte = b;
+        self.col
     }
-    s[..b].chars().count()
+}
+
+fn char_len(s: &str) -> usize {
+    if s.is_ascii() { s.len() } else { s.chars().count() }
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -1562,7 +1582,7 @@ fn lex_js_ts(line: &str, mut state: LexState, jsx: bool, ts: bool) -> (Vec<Highl
                             }
                             if i > expr_start {
                                 let (sub, _) = lex_js_ts(buf.slice(expr_start, i), LexState::Normal, jsx, ts);
-                                let off = byte_to_char_col(buf.s, expr_start);
+                                let off = buf.cols.at(expr_start);
                                 for mut sp in sub {
                                     sp.start += off;
                                     sp.end += off;
@@ -4643,5 +4663,47 @@ mod tests {
         let toks = span_texts(src, &hl.lines[0]);
         assert!(toks.contains(&("\"héllo 🚀\"", "string".into())));
         assert!(toks.contains(&("# cmt", "comment".into())));
+    }
+
+    #[test]
+    fn char_cols_match_counting_from_the_start() {
+        let s = "aé🚀b\"ü\"中文x";
+        let naive = |b: usize| {
+            let mut b = b.min(s.len());
+            while !s.is_char_boundary(b) {
+                b -= 1;
+            }
+            s[..b].chars().count()
+        };
+        let mut cols = CharCols::new(s);
+        // Forward, backward, mid-char and past-the-end offsets, in mixed order.
+        for b in [0, 1, 3, 2, 7, 4, 11, 30, 5, 0, 14, 9, s.len(), 6] {
+            assert_eq!(cols.at(b), naive(b), "byte {b}");
+        }
+    }
+
+    #[test]
+    fn json_spans_on_a_non_ascii_line_land_on_char_columns() {
+        let reg = LanguageRegistry::builtin();
+        let lang = reg.by_name("json").unwrap();
+        let src = r#"{"név": "Grüße \"🚀\"", "n": -1.5, "ok": true}"#;
+        let toks = span_texts(src, &highlight(&reg, &lang, src).lines[0]);
+        assert!(toks.contains(&("\"név\"", "property".into())), "{toks:?}");
+        assert!(toks.contains(&("\\\"", "escape".into())), "{toks:?}");
+        assert!(toks.contains(&("-1.5", "number".into())), "{toks:?}");
+        assert!(toks.contains(&("true", "boolean".into())), "{toks:?}");
+    }
+
+    /// A one-line minified JSON with any non-ASCII char used to cost O(len) per span.
+    #[test]
+    fn long_non_ascii_line_lexes_in_linear_time() {
+        let reg = LanguageRegistry::builtin();
+        let lang = reg.by_name("json").unwrap();
+        let record = r#"{"id": 12345, "title": "Grüße", "tags": ["a", "b"], "ok": true},"#;
+        let line = format!("[{}]", record.repeat(2 * 1024 * 1024 / record.len()));
+        let started = std::time::Instant::now();
+        let spans = highlight(&reg, &lang, &line).lines.remove(0);
+        assert!(spans.len() > 100_000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "took {:?}", started.elapsed());
     }
 }

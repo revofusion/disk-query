@@ -244,7 +244,7 @@ impl App {
                     }
                 }
             }
-            BgMessage::FsChanged { paths: _, git_history } => {
+            BgMessage::FsChanged { git_history } => {
                 self.file_list = None;
                 self.sync_from_disk();
                 self.refresh_git();

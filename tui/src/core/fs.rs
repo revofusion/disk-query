@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::types::{AppEvent, BgMessage, LoadedText, ReadError, TextEncoding, TreeFilter, TreeNode};
 
@@ -460,8 +460,70 @@ struct TreeWatch {
     _watcher: notify::RecommendedWatcher,
 }
 
+/// A burst ends after this much silence…
+const COALESCE_QUIET: Duration = Duration::from_millis(100);
+/// …or this long after it began, so a sustained stream of changes (a build, a large delete)
+/// still refreshes the UI instead of holding it back until the stream stops.
+const COALESCE_MAX: Duration = Duration::from_secs(1);
+
+/// What one coalesced burst of watcher events touched.
+#[derive(Debug, Default, PartialEq)]
+struct Burst {
+    /// Content (not VCS-internal) changed, or the backend gave no paths.
+    any: bool,
+    /// `.git/HEAD` or `.git/refs` moved.
+    git_history: bool,
+}
+
+/// Block for the next event, then fold in everything that arrives until `quiet` passes with
+/// no event or `max` passes in total. None once the watcher (the sender) is gone. Each event
+/// costs time linear in its own paths, so a burst of any size drains in linear time.
+fn coalesce(
+    rx: &mpsc::Receiver<notify::Result<notify::Event>>,
+    quiet: Duration,
+    max: Duration,
+    classify: &dyn Fn(&Path) -> Option<bool>,
+) -> Option<Burst> {
+    let first = rx.recv().ok()?;
+    let deadline = Instant::now() + max;
+    let mut burst = Burst::default();
+    let mut take = |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        // Nothing later can add to a burst that already moved git history.
+        if burst.git_history || matches!(ev.kind, notify::EventKind::Access(_)) {
+            return;
+        }
+        if ev.paths.is_empty() {
+            burst.any = true;
+        }
+        for p in &ev.paths {
+            match classify(p) {
+                Some(true) => {
+                    burst.git_history = true;
+                    burst.any = true;
+                }
+                Some(false) => burst.any = true,
+                None => {}
+            }
+        }
+    };
+    take(first);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(quiet.min(left)) {
+            Ok(res) => take(res),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    Some(burst)
+}
+
 /// Watch `root` recursively (ignoring VCS dirs) plus `.git/HEAD` and `.git/refs`.
-/// Bursts are coalesced (~100 ms) into one `BgMessage::FsChanged` sent on `tx`.
+/// Bursts are coalesced (see [`coalesce`]) into one `BgMessage::FsChanged` sent on `tx`.
 /// Dropping the returned handle stops watching.
 pub fn watch_tree(root: &Path, tx: Sender<AppEvent>) -> Option<Box<dyn std::any::Any + Send>> {
     use notify::{RecursiveMode, Watcher};
@@ -481,22 +543,12 @@ pub fn watch_tree(root: &Path, tx: Sender<AppEvent>) -> Option<Box<dyn std::any:
         let _ = watcher.watch(&refs, RecursiveMode::Recursive);
     }
 
-    let root = root.to_path_buf();
-    let real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    // FSEvents reports real paths (`/private/var/…`): classify against both spellings.
     let real_git = std::fs::canonicalize(&git_dir).unwrap_or_else(|_| git_dir.clone());
     let real_common = std::fs::canonicalize(&common_dir).unwrap_or_else(|_| common_dir.clone());
     std::thread::Builder::new()
         .name("dq-tui-watch-tree".into())
         .spawn(move || {
-            // FSEvents reports real paths (`/private/var/…`): rebase onto the opened root.
-            let rebase = |p: PathBuf| -> PathBuf {
-                if real_root != root
-                    && let Ok(rel) = p.strip_prefix(&real_root)
-                {
-                    return root.join(rel);
-                }
-                p
-            };
             let classify_any = |p: &Path| -> Option<bool> {
                 let a = classify(p, &git_dir, &common_dir);
                 let b = classify(p, &real_git, &real_common);
@@ -508,47 +560,12 @@ pub fn watch_tree(root: &Path, tx: Sender<AppEvent>) -> Option<Box<dyn std::any:
                     Some(false)
                 }
             };
-            // Blocks until the first event; exits when the watcher (and its sender) drop.
-            while let Ok(first) = raw_rx.recv() {
-                let mut paths: Vec<PathBuf> = Vec::new();
-                let mut git_history = false;
-                let mut any = false;
-                let mut take = |res: notify::Result<notify::Event>| {
-                    let Ok(ev) = res else { return };
-                    if matches!(ev.kind, notify::EventKind::Access(_)) {
-                        return;
-                    }
-                    if ev.paths.is_empty() {
-                        any = true;
-                    }
-                    for p in ev.paths {
-                        match classify_any(&p) {
-                            Some(true) => {
-                                git_history = true;
-                                any = true;
-                            }
-                            Some(false) => {
-                                any = true;
-                                let p = rebase(p);
-                                if !paths.contains(&p) {
-                                    paths.push(p);
-                                }
-                            }
-                            None => {}
-                        }
-                    }
-                };
-                take(first);
-                // Coalesce: keep draining until 100 ms pass without an event.
-                loop {
-                    match raw_rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(res) => take(res),
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                    }
-                }
-                if any
-                    && tx.send(AppEvent::Bg(Box::new(BgMessage::FsChanged { paths, git_history }))).is_err()
+            // Exits when the watcher (and its sender) drop.
+            while let Some(burst) = coalesce(&raw_rx, COALESCE_QUIET, COALESCE_MAX, &classify_any) {
+                if burst.any
+                    && tx
+                        .send(AppEvent::Bg(Box::new(BgMessage::FsChanged { git_history: burst.git_history })))
+                        .is_err()
                 {
                     return;
                 }
@@ -840,20 +857,62 @@ mod tests {
         let handle = watch_tree(&r, tx);
         assert!(handle.is_some());
         std::thread::sleep(Duration::from_millis(300));
+        while rx.try_recv().is_ok() {}
         fs::write(r.join("new.txt"), "x").unwrap();
         let mut got = false;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
             if let Ok(AppEvent::Bg(msg)) = rx.recv_timeout(Duration::from_millis(200))
-                && let BgMessage::FsChanged { paths, .. } = *msg
-                && paths.iter().any(|p| p.ends_with("new.txt"))
+                && let BgMessage::FsChanged { git_history: false } = *msg
             {
-                assert!(paths.iter().all(|p| p.starts_with(&r)), "{paths:?}");
                 got = true;
                 break;
             }
         }
         assert!(got, "no FsChanged for new.txt");
         drop(handle);
+    }
+
+    fn file_event(path: PathBuf) -> notify::Result<notify::Event> {
+        Ok(notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::File)).add_path(path))
+    }
+
+    /// Deleting a large directory queues one event per file at once. The burst must drain in
+    /// linear time; deduplicating paths in a Vec made this quadratic and pinned a core for hours.
+    #[test]
+    fn coalesce_drains_a_huge_burst_quickly() {
+        let (tx, rx) = mpsc::channel();
+        for i in 0..200_000 {
+            tx.send(file_event(PathBuf::from(format!("/r/big/d{}/f{i}.txt", i % 100)))).unwrap();
+        }
+        tx.send(file_event(PathBuf::from("/r/.git/refs/heads/main"))).unwrap();
+        let started = Instant::now();
+        let classify_r = |p: &Path| classify(p, Path::new("/r/.git"), Path::new("/r/.git"));
+        let burst = coalesce(&rx, Duration::from_millis(50), Duration::from_secs(60), &classify_r);
+        assert_eq!(burst, Some(Burst { any: true, git_history: true }));
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        drop(tx);
+    }
+
+    /// A steady stream of changes never leaves a quiet gap; the burst must still end at `max`
+    /// so the UI refreshes while the stream lasts.
+    #[test]
+    fn coalesce_ends_a_sustained_stream_at_max() {
+        let (tx, rx) = mpsc::channel();
+        let feeder = std::thread::spawn(move || {
+            for i in 0..300 {
+                if tx.send(file_event(PathBuf::from(format!("/r/f{i}")))).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let started = Instant::now();
+        let classify_r = |p: &Path| classify(p, Path::new("/r/.git"), Path::new("/r/.git"));
+        let burst = coalesce(&rx, Duration::from_millis(100), Duration::from_millis(300), &classify_r);
+        assert_eq!(burst, Some(Burst { any: true, git_history: false }));
+        assert!(started.elapsed() < Duration::from_millis(1500), "took {:?}", started.elapsed());
+        drop(rx);
+        feeder.join().unwrap();
     }
 }
