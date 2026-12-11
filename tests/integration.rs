@@ -643,3 +643,45 @@ fn private_and_macos_tcc_filtering_in_delta_and_paths() {
     let idx_bg = MmapIndex::open(&idx_path).unwrap();
     assert!(idx_bg.lookup_path(&root.join("top_added.txt")).is_some());
 }
+
+#[test]
+fn history_diff_respects_max_depth_for_deleted_dirs() {
+    use dq::analytics::{append_history_snapshot, diff_since_history};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("srv");
+    fs::create_dir_all(root.join("keep/deep/deeper")).unwrap();
+    fs::create_dir_all(root.join("gone/inner")).unwrap();
+    fs::write(root.join("keep/deep/deeper/big.bin"), vec![b'k'; 300_000]).unwrap();
+    fs::write(root.join("gone/inner/big.bin"), vec![b'g'; 300_000]).unwrap();
+
+    let idx_path = tmp.path().join("srv.dqi");
+    let opts = ScanOptions {
+        threads: 2,
+        ..ScanOptions::default()
+    };
+    let s1 = scan_tree(&root, &opts).unwrap();
+    build_and_write_index(&s1, &idx_path, 1).unwrap();
+    let idx = MmapIndex::open(&idx_path).unwrap();
+    append_history_snapshot(&idx, 10_000).unwrap();
+    drop(idx);
+
+    // Only `gone` (depth 1) really disappears; `keep/deep/deeper` is unchanged.
+    fs::remove_dir_all(root.join("gone")).unwrap();
+    let s2 = scan_tree(&root, &opts).unwrap();
+    build_and_write_index(&s2, &idx_path, 2).unwrap();
+    let idx = MmapIndex::open(&idx_path).unwrap();
+
+    // With max_depth = 1, rows deeper than depth 1 must not appear: the live walk never
+    // visits them, so they used to be reported as false "shrank to 0" entries.
+    let d1 = diff_since_history(&idx, 0, 100_000, 10, 1, true).unwrap();
+    assert!(d1.top_grew.is_empty());
+    let shrank: Vec<&str> = d1.top_shrank.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(shrank, vec!["gone"]);
+
+    // A deeper max_depth still reports the deleted subtree, and nothing under `keep`.
+    let d3 = diff_since_history(&idx, 0, 100_000, 10, 3, true).unwrap();
+    let mut shrank3: Vec<&str> = d3.top_shrank.iter().map(|e| e.path.as_str()).collect();
+    shrank3.sort_unstable();
+    assert_eq!(shrank3, vec!["gone", "gone/inner"]);
+}

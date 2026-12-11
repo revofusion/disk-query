@@ -1818,6 +1818,11 @@ pub fn list_history_snapshots(index_path: &Path) -> io::Result<Vec<HistorySnapsh
     Ok(parse_history_headers(&mmap))
 }
 
+/// Depth of a non-empty root-relative path (`"a"` = 1, `"a/b"` = 2), matching the live walk's depth.
+fn rel_depth(rel: &[u8]) -> usize {
+    rel.iter().filter(|&&b| b == b'/').count() + 1
+}
+
 /// Diff the live `MmapIndex` against the rolling `.history` snapshot closest to `now - since_secs`.
 /// Zero-copy `mmap` decode of `.history` + pruned DFS walk of live index (zero per-dir Vec allocs!).
 pub fn diff_since_history(
@@ -2081,9 +2086,11 @@ pub fn diff_since_history(
         }
     }
 
-    // Deleted directories present in history snapshot but missing from live tree
+    // Deleted directories present in history snapshot but missing from live tree.
+    // The live walk stops at `max_depth`, so deeper snapshot dirs are never marked `seen`;
+    // skip them instead of reporting them as false "shrank to 0" rows.
     for (&rel, &(old_b, old_f, seen)) in &old_map {
-        if seen || rel.is_empty() {
+        if seen || rel.is_empty() || rel_depth(rel) > max_depth {
             continue;
         }
         let delta = -(old_b as i128);
