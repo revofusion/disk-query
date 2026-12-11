@@ -233,8 +233,8 @@ impl App {
                     false
                 }
             }
-            Drag::Scrollbar => {
-                self.scroll_editor_to_track_row(row);
+            Drag::Scrollbar { grab } => {
+                self.scroll_editor_to_track_row(row, grab);
                 true
             }
             Drag::Select => {
@@ -257,23 +257,33 @@ impl App {
         }
     }
 
-    fn scroll_editor_to_track_row(&mut self, row: u16) {
+    /// Scroll so the thumb's top sits `grab` rows above the pointer's track row, using
+    /// the geometry of the view that was drawn (`thumb`'s exact inverse).
+    fn scroll_editor_to_track_row(&mut self, row: u16, grab: usize) {
         let area = self.hit.viewports.editor_text;
-        if area.height == 0 {
+        let Some(view) = &self.last_view else { return };
+        let height = view.track.len();
+        if area.height == 0 || height == 0 {
             return;
         }
-        let rel = row.saturating_sub(area.y).min(area.height.saturating_sub(1)) as usize;
-        let opts = self.current_view_options(area.width, area.height);
+        let rel = usize::from(row.saturating_sub(area.y)).min(height - 1);
+        let top = editor::view::top_for_thumb(view.scroll_lines, height, view.max_top, rel.saturating_sub(grab));
         if let Some(buf) = self.active_buffer_mut() {
-            let total = editor::view::total_rows(&buf.doc, &opts).max(1);
-            let denom = area.height.saturating_sub(1).max(1) as usize;
-            let target = (rel * total.saturating_sub(1)) / denom;
-            let max_line = buf.doc.visible_line_count().saturating_sub(1);
-            buf.scroll.top_line = target.min(max_line);
+            buf.scroll.top_line = top;
             buf.scroll.top_segment = 0;
             buf.scroll.center_pending = false;
             buf.scroll.free_scroll = true;
         }
+    }
+
+    /// Rows between the drawn thumb's top and track row `row`: kept while dragging when
+    /// the thumb itself is pressed; a press elsewhere on the track centres the thumb there.
+    fn scrollbar_grab(&self, row: u16) -> usize {
+        let Some(view) = &self.last_view else { return 0 };
+        let rel = usize::from(row.saturating_sub(self.hit.viewports.editor_text.y));
+        let Some(start) = view.track.iter().position(|c| c.thumb) else { return 0 };
+        let len = view.track[start..].iter().take_while(|c| c.thumb).count();
+        if (start..start + len).contains(&rel) { rel - start } else { len / 2 }
     }
 
     pub(crate) fn handle_wheel(&mut self, col: u16, row: u16, delta: isize) {
@@ -497,8 +507,9 @@ impl App {
             }
             HitTarget::EditorScrollbar => {
                 self.focus = Focus::Editor;
-                self.drag = Some(Drag::Scrollbar);
-                self.scroll_editor_to_track_row(row);
+                let grab = self.scrollbar_grab(row);
+                self.drag = Some(Drag::Scrollbar { grab });
+                self.scroll_editor_to_track_row(row, grab);
             }
             HitTarget::PageRow(idx) => {
                 self.focus = Focus::Editor;

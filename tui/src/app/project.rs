@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use ratatui::layout::Rect;
+
 use crate::app::actions::find_conflicts;
 use crate::app::keys::{help_sections, hints_for, key_sections_for, welcome_keys, Overrides};
 use crate::app::overlays::{search_row_at, SearchRowRef};
@@ -402,7 +404,8 @@ impl App {
                 note: note.clone(),
             },
             PreviewCache::File { doc, hl } => {
-                let area = self.editor_text_size();
+                // Below the preview's title bar.
+                let area = self.editor_text_size_for(doc, 1);
                 let opts = ViewOptions {
                     width: area.0,
                     height: area.1,
@@ -436,20 +439,39 @@ impl App {
         }
     }
 
-    fn editor_text_size(&self) -> (u16, u16) {
-        let r = self.hit.viewports.editor_text;
-        if r.width > 0 && r.height > 0 {
-            (r.width, r.height)
-        } else {
-            let side = if self.sidebar_visible { self.sidebar_width_cols() + 1 } else { 0 };
-            let w = self.screen.0.saturating_sub(side + 9).max(20);
-            let h = self.screen.1.saturating_sub(4).max(5);
-            (w, h)
+    /// Editor slot body (gutter + text + tracks) as last drawn; before the first draw,
+    /// the layout's estimate: screen minus sidebar + divider and the tab, breadcrumb and
+    /// status rows.
+    fn editor_body(&self) -> Rect {
+        let body = self.hit.viewports.editor_body;
+        if body.width > 0 && body.height > 0 {
+            return body;
         }
+        let side = if self.sidebar_visible { self.sidebar_width_cols() + 1 } else { 0 };
+        Rect::new(side, 0, self.screen.0.saturating_sub(side).max(29), self.screen.1.saturating_sub(4).max(5))
+    }
+
+    /// Text area for an editor showing `doc` below `top_rows` rows (notice, preview bar):
+    /// the slot body minus `doc`'s own gutter. The last drawn text rect fits the previous
+    /// file's gutter (line digits, fold column), so a newly opened file wrapped at the
+    /// wrong width until something else redrew the screen.
+    fn editor_text_size_for(&self, doc: &editor::Document, top_rows: u16) -> (u16, u16) {
+        let body = self.editor_body();
+        let top_rows = top_rows.min(body.height - 1);
+        let body = Rect::new(body.x, body.y + top_rows, body.width, body.height - top_rows);
+        let (number_width, fold_column) = editor::view::gutter(doc, self.config.tab_size);
+        let text = ui::editor_text_rect(body, number_width, fold_column);
+        (text.width, text.height)
     }
 
     fn project_editor_view(&mut self, path: &PathBuf) -> EditorView {
-        let (w, h) = self.editor_text_size();
+        let notice = self.notice.clone().or_else(|| {
+            self.buffers[path]
+                .disk_changed
+                .then(|| "File changed on disk with unsaved edits — press Ctrl+S to resolve".into())
+        });
+        let notice_row = notice.as_deref().is_some_and(|n| !n.is_empty());
+        let (w, h) = self.editor_text_size_for(&self.buffers[path].doc, u16::from(notice_row));
         let opts = self.current_view_options(w, h);
         let key = {
             let buf = &self.buffers[path];
@@ -506,12 +528,6 @@ impl App {
             }
             _ => (Vec::new(), None),
         };
-
-        let notice = self.notice.clone().or_else(|| {
-            self.buffers[path]
-                .disk_changed
-                .then(|| "File changed on disk with unsaved edits — press Ctrl+S to resolve".into())
-        });
 
         let registry = &self.registry;
         let buf = self.buffers.get_mut(path).expect("buffer exists");

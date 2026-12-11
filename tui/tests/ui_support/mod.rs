@@ -176,6 +176,8 @@ pub fn editor_view(lines: &[&str]) -> EditorView {
         wrap: true,
         hscroll: 0,
         notice: None,
+        scroll_lines: lines.len(),
+        max_top: lines.len().saturating_sub(1),
     }
 }
 

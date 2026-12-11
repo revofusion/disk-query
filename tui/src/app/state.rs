@@ -455,7 +455,8 @@ pub(crate) struct EditorSlotKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Drag {
     Divider,
-    Scrollbar,
+    /// `grab`: track rows between the thumb's top and the pointer when pressed.
+    Scrollbar { grab: usize },
     Select,
 }
 

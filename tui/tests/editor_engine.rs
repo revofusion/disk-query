@@ -1,13 +1,13 @@
 //! Comprehensive integration tests for the `druk::editor` subsystem:
 //! syntax highlighting across 30+ languages, incremental caching, markdown parsing,
-//! and windowed viewport rendering (`build_view`, `screen_to_pos`, `scroll_by`, `total_rows`).
+//! and windowed viewport rendering (`build_view`, `screen_to_pos`, `scroll_by`).
 
 use std::path::Path;
 use std::time::Instant;
 
 use dq_tui::editor::highlight::{HighlightCache, LanguageRegistry, highlight, highlight_lines};
 use dq_tui::editor::markdown::{parse_inline, parse_markdown};
-use dq_tui::editor::view::{build_view, screen_to_pos, scroll_by, total_rows};
+use dq_tui::editor::view::{build_view, screen_to_pos, scroll_by};
 use dq_tui::editor::{Document, VimMachine};
 use dq_tui::types::{
     CardPart, CardTone, CursorPos, CursorStyle, Decorations, Diagnostic, EditCommand,
@@ -311,7 +311,6 @@ fn large_file_performance_highlight_cache_and_windowed_view() {
     // Scroll by ±3 on wrapped large file
     scroll_by(&doc, &opts, &mut scroll, 3);
     assert_eq!(scroll.top_line, 3);
-    assert_eq!(total_rows(&doc, &opts), 20_000);
 
     // Ensure VimMachine integrates cleanly with Document + build_view
     let mut doc2 = Document::new("hello world");

@@ -149,7 +149,8 @@ fn rich_editor_view() -> EditorView {
         },
     ];
 
-    let mut track = vec![TrackCell::default(); rows.len()];
+    let lines = rows.len();
+    let mut track = vec![TrackCell::default(); lines];
     track[0] = TrackCell { problem: None, git: Some(LineChangeKind::Added), thumb: true };
     track[1] = TrackCell { problem: Some(Severity::Error), git: Some(LineChangeKind::Modified), thumb: true };
     track[5] = TrackCell { problem: Some(Severity::Warning), git: None, thumb: false };
@@ -167,6 +168,8 @@ fn rich_editor_view() -> EditorView {
         hscroll: 0,
         track,
         notice: None,
+        scroll_lines: lines,
+        max_top: lines - 1,
     }
 }
 

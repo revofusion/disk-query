@@ -55,6 +55,9 @@ pub fn build_view(
     let caret_layout = line_layout(doc, caret_logical, width, tab, wrap);
     let caret_seg = caret_layout.segment_for_col(caret.col);
 
+    // Largest `top_line` scrolling reaches (the scrollbar thumb's bottom).
+    let mut max_top = vis_count - 1;
+
     // Adjust vertical scroll: explicit center_pending, or keep caret visible when focused
     // (unless detached via `scroll.free_scroll` from mouse-wheel / scrollbar dragging).
     if height > 0 {
@@ -92,7 +95,11 @@ pub fn build_view(
 
         // Clamp bottom scroll when scroll_past_end is false.
         if !opts.scroll_past_end {
-            clamp_scroll_end(doc, &fmap, Some(decorations), scroll, width, height, tab, wrap);
+            let end = scroll_end(doc, &fmap, Some(decorations), width, height, tab, wrap);
+            if (scroll.top_line, scroll.top_segment) > end {
+                (scroll.top_line, scroll.top_segment) = end;
+            }
+            max_top = end.0;
         }
     } else {
         scroll.center_pending = false;
@@ -118,7 +125,7 @@ pub fn build_view(
         (!decorations.reviews.is_empty()).then(|| index_reviews(&decorations.reviews));
 
     // Cached O(1) check — also lets us skip `folds_from` per visible line when false.
-    let fold_column = !doc.folds().is_empty() || doc.has_foldable(opts.tab_size);
+    let (number_width, fold_column) = gutter(doc, opts.tab_size);
 
     // Word under cursor for same-word highlights (only when focused with no selection).
     let active_word = if opts.focused && doc.selection().is_none() {
@@ -240,8 +247,7 @@ pub fn build_view(
         }
     }
 
-    let number_width = digit_count(doc.line_count().max(1)).max(3) as u16;
-    let track = build_track(doc, &fmap, decorations, scroll, height);
+    let track = build_track(doc, decorations, scroll, height, vis_count, max_top);
 
     EditorView {
         path: path.to_path_buf(),
@@ -256,6 +262,8 @@ pub fn build_view(
         hscroll: if wrap { 0 } else { scroll.hscroll },
         track,
         notice: decorations.notice.clone(),
+        scroll_lines: vis_count,
+        max_top,
     }
 }
 
@@ -303,7 +311,10 @@ pub fn scroll_by(doc: &Document, opts: &ViewOptions, scroll: &mut EditorScroll, 
 
     if height > 0 {
         if !opts.scroll_past_end {
-            clamp_scroll_end(doc, &fmap, None, scroll, width, height, tab, wrap);
+            let end = scroll_end(doc, &fmap, None, width, height, tab, wrap);
+            if (scroll.top_line, scroll.top_segment) > end {
+                (scroll.top_line, scroll.top_segment) = end;
+            }
         } else {
             // Even with scroll_past_end, don't scroll a short file (<= height rows) off screen.
             if !has_more_than_height_rows(doc, &fmap, width, height, tab, wrap) {
@@ -314,21 +325,35 @@ pub fn scroll_by(doc: &Document, opts: &ViewOptions, scroll: &mut EditorScroll, 
     }
 }
 
-/// Total visual rows of the document at this width (for the scrollbar).
-pub fn total_rows(doc: &Document, opts: &ViewOptions) -> usize {
-    let fmap = FoldMap::build(doc);
-    let vis_count = fmap.visible_count();
-    let width = opts.width as usize;
-    if !opts.wrap || width == 0 {
-        return vis_count;
+/// Gutter `doc` needs: line-number digits and whether a fold column shows. The text
+/// area is the pane body minus this gutter (`ui::editor_text_rect`).
+pub fn gutter(doc: &Document, tab_size: u8) -> (u16, bool) {
+    let number_width = digit_count(doc.line_count().max(1)).max(3) as u16;
+    (number_width, !doc.folds().is_empty() || doc.has_foldable(tab_size))
+}
+
+/// Scrollbar thumb `(start, len)` on a `height`-row track for `count` visible lines with
+/// `top` first on screen, where scrolling stops at `max_top`; None when everything fits.
+pub fn thumb(count: usize, height: usize, top: usize, max_top: usize) -> Option<(usize, usize)> {
+    if height == 0 || count <= height {
+        return None;
     }
-    let tab = opts.tab_size.clamp(1, 16) as usize;
-    let mut sum = 0usize;
-    for vis in 0..vis_count {
-        let logical = fmap.visible_to_logical(vis);
-        sum += segment_count(doc, logical, width, tab);
+    let len = ((height * height) / count).clamp(1, height);
+    if max_top == 0 {
+        return Some((0, len));
     }
-    sum
+    Some(((top.min(max_top) * (height - len)) / max_top, len))
+}
+
+/// The `top` that puts the thumb's start on track row `start` (the inverse of [`thumb`]),
+/// so a dragged thumb stays under the pointer.
+pub fn top_for_thumb(count: usize, height: usize, max_top: usize, start: usize) -> usize {
+    let Some((_, len)) = thumb(count, height, 0, max_top) else { return 0 };
+    let max_start = height - len;
+    if max_start == 0 {
+        return 0;
+    }
+    (start.min(max_start) * max_top).div_ceil(max_start)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -805,28 +830,25 @@ fn ensure_caret_visible(
     }
 }
 
+/// The last `(top_line, top_segment)` that still fills the screen when scrolling
+/// past the end is off.
 #[allow(clippy::too_many_arguments)]
-fn clamp_scroll_end(
+fn scroll_end(
     doc: &Document,
     fmap: &FoldMap,
     decorations: Option<&Decorations>,
-    scroll: &mut EditorScroll,
     width: usize,
     height: usize,
     tab: usize,
     wrap: bool,
-) {
+) -> (usize, usize) {
     let vis_count = fmap.visible_count().max(1);
     let last_vis = vis_count - 1;
     let last_seg = line_segment_count(doc, fmap, last_vis, width, tab, wrap).saturating_sub(1);
     let back = height.saturating_sub(1);
-    let (max_top_line, max_top_seg) = match decorations {
+    match decorations {
         Some(dec) => step_back_with_cards(doc, fmap, dec, last_vis, last_seg, back, width, tab, wrap),
         None => step_visual(doc, fmap, last_vis, last_seg, -(back as isize), width, tab, wrap),
-    };
-    if (scroll.top_line, scroll.top_segment) > (max_top_line, max_top_seg) {
-        scroll.top_line = max_top_line;
-        scroll.top_segment = max_top_seg;
     }
 }
 
@@ -1297,10 +1319,11 @@ fn filler_row() -> EditorRow {
 
 fn build_track(
     doc: &Document,
-    fmap: &FoldMap,
     decorations: &Decorations,
     scroll: &EditorScroll,
     height: usize,
+    scroll_lines: usize,
+    max_top: usize,
 ) -> Vec<TrackCell> {
     if height == 0 {
         return Vec::new();
@@ -1322,14 +1345,8 @@ fn build_track(
         track[bucket.min(height - 1)].git = Some(g.kind);
     }
 
-    let vis_count = fmap.visible_count().max(1);
-    if vis_count > height {
-        let thumb_len = ((height * height) / vis_count).clamp(1, height);
-        let max_scroll = vis_count.saturating_sub(1).max(1);
-        let top = scroll.top_line.min(max_scroll);
-        let max_start = height.saturating_sub(thumb_len);
-        let thumb_start = (top * max_start) / max_scroll;
-        for cell in track.iter_mut().skip(thumb_start).take(thumb_len) {
+    if let Some((start, len)) = thumb(scroll_lines, height, scroll.top_line, max_top) {
+        for cell in track.iter_mut().skip(start).take(len) {
             cell.thumb = true;
         }
     }
@@ -1391,7 +1408,6 @@ mod tests {
         assert_eq!(screen_to_pos(&view, 1, 4), Some(CursorPos::new(0, 14)));
         assert_eq!(screen_to_pos(&view, 2, 2), Some(CursorPos::new(1, 2)));
         assert_eq!(screen_to_pos(&view, 3, 0), None);
-        assert_eq!(total_rows(&doc, &o), 3);
     }
 
     #[test]
@@ -1435,7 +1451,6 @@ mod tests {
         assert!(view.rows[0].virtual_text.as_ref().unwrap().0.contains("2 lines"));
         assert_eq!(view.rows[1].line, Some(3));
         assert_eq!(view.rows[2].line, Some(4));
-        assert_eq!(total_rows(&doc, &o), 3);
     }
 
     #[test]

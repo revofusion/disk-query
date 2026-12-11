@@ -2246,6 +2246,10 @@ pub struct EditorView {
     pub track: Vec<TrackCell>,
     /// `file changed on disk` banner etc.
     pub notice: Option<String>,
+    /// Visible (unfolded) lines and the largest `top_line` scrolling reaches: the thumb
+    /// geometry, so a scrollbar drag maps a track row back to exactly what was drawn.
+    pub scroll_lines: usize,
+    pub max_top: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2638,9 +2642,12 @@ pub struct Viewports {
     pub tabs_rect: Rect,
     /// Total virtual column width of all tabs in the tab bar.
     pub tabs_content_width: u16,
-    /// Editor text area (excludes gutter, tracks, scrollbar). `width`/`height` are what
-    /// `editor::view::build_view` should wrap/window to.
+    /// Editor text area (excludes gutter, tracks, scrollbar) as last drawn: its gutter
+    /// was sized for the file then shown.
     pub editor_text: Rect,
+    /// Editor slot body below tabs and breadcrumbs (gutter + text + tracks): the next
+    /// file's text area is this minus that file's own gutter.
+    pub editor_body: Rect,
     /// Rows available to an editor-slot page's list (diff/graph/settings/markdown).
     pub page_list: u16,
     /// Rows available to the top overlay's list.

@@ -385,6 +385,54 @@ fn mouse_click_in_editor_text_and_wheel_scroll() {
     assert!(screen.contains("line_"));
 }
 
+/// Drawn thumb `(start, len)` in track rows.
+fn drawn_thumb(app: &mut App) -> (usize, usize) {
+    let EditorSlot::Editor(v) = app.render_state().slot else { panic!("editor slot") };
+    let start = v.track.iter().position(|c| c.thumb).expect("thumb drawn");
+    (start, v.track[start..].iter().take_while(|c| c.thumb).count())
+}
+
+#[test]
+fn scrollbar_drag_keeps_thumb_under_pointer_with_wrapped_lines() {
+    let proj = TempDir::new().unwrap();
+    let cfg = TempDir::new().unwrap();
+    let file = proj.path().join("wrapped.txt");
+    // Every third line wraps several times, so screen rows far outnumber lines.
+    let body: String = (0..300)
+        .map(|i| if i % 3 == 0 { format!("{i} {}\n", "long ".repeat(80)) } else { format!("{i}\n") })
+        .collect();
+    std::fs::write(&file, body).unwrap();
+
+    let mut app = make_app(&proj, &cfg, EntryMode::SingleFile, Some(file));
+    let (hit, _) = render_once(&mut app, 120, 36);
+    let sb = hit
+        .regions
+        .iter()
+        .find(|r| r.target == HitTarget::EditorScrollbar)
+        .expect("scrollbar hit region")
+        .area;
+    let (start, len) = drawn_thumb(&mut app);
+    assert!(len >= 1 && usize::from(sb.height) > len);
+    let max_start = usize::from(sb.height) - len;
+
+    // Grabbing the thumb doesn't move it; dragging keeps the grabbed row under the pointer.
+    let grab = len / 2;
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Left), sb.x, sb.y + (start + grab) as u16));
+    render_once(&mut app, 120, 36);
+    assert_eq!(drawn_thumb(&mut app).0, start);
+    for target in [10usize, 20, 33, 5, 0] {
+        app.handle(mouse(MouseEventKind::Drag(MouseButton::Left), sb.x, sb.y + target as u16));
+        render_once(&mut app, 120, 36);
+        assert_eq!(drawn_thumb(&mut app).0, target.saturating_sub(grab).min(max_start), "pointer row {target}");
+    }
+    app.handle(mouse(MouseEventKind::Up(MouseButton::Left), sb.x, sb.y));
+
+    // Pressing the track below the thumb centres the thumb on the pointer.
+    app.handle(mouse(MouseEventKind::Down(MouseButton::Left), sb.x, sb.y + 20));
+    render_once(&mut app, 120, 36);
+    assert_eq!(drawn_thumb(&mut app).0, (20 - len / 2).min(max_start));
+}
+
 #[test]
 fn regression_theme_sync_confirm_enter_picker_line_col_markdown_diff_and_search() {
     let proj = TempDir::new().unwrap();

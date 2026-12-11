@@ -16,7 +16,7 @@ use tempfile::TempDir;
 use dq_tui::app::{App, AppPaths};
 use dq_tui::editor::highlight::{HighlightCache, LanguageRegistry};
 use dq_tui::editor::markdown::parse_markdown;
-use dq_tui::editor::view::{build_view, scroll_by, total_rows};
+use dq_tui::editor::view::{build_view, scroll_by};
 use dq_tui::editor::Document;
 use dq_tui::types::*;
 use dq_tui::ui;
@@ -328,14 +328,6 @@ fn bench_03_editor_20k_scroll_and_typing() {
         flat_samples.push(t0.elapsed().as_nanos());
     }
     print_stats("03d. build_view+scroll_by (50k flat log)", flat_samples);
-
-    let t_tot = Instant::now();
-    let rows = total_rows(&flat, &opts_wrap);
-    println!(
-        "[perf] {:<48} {:8.1} µs (rows={rows})",
-        "03e. total_rows (50k flat log, wrap=on)",
-        t_tot.elapsed().as_nanos() as f64 / 1_000.0
-    );
 }
 
 #[test]

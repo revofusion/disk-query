@@ -18,6 +18,7 @@ mod commit_graph;
 mod diff_page;
 pub(crate) mod draw;
 mod editor_pane;
+pub(crate) use editor_pane::text_rect as editor_text_rect;
 mod extensions_panel;
 mod file_tree;
 mod git_panel;
@@ -138,6 +139,7 @@ fn draw_slot(buf: &mut Buffer, slot: Rect, state: &RenderState, cx: &mut Cx) {
             body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
         }
     }
+    cx.hits.viewports.editor_body = body;
     // Until an editor is drawn, report the text area a default editor would get.
     cx.hits.viewports.editor_text = editor_pane::text_rect(body, 3, true);
     if body.height == 0 {
