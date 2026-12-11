@@ -13,6 +13,7 @@ pub mod dq_sizes;
 pub mod extensions;
 pub mod fs;
 pub mod git;
+pub mod json;
 pub mod keybindings;
 pub mod lsp;
 pub mod remote;

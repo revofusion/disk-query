@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::types::{AppEvent, BgMessage, LoadedText, ReadError, TextEncoding, TreeFilter, TreeNode};
+use crate::core::json;
+use crate::types::{AppEvent, BgMessage, JsonStyle, LoadedText, ReadError, TextEncoding, TreeFilter, TreeNode};
 
 /// Directories that are never listed, searched or watched as content.
 pub const VCS_DIRS: [&str; 4] = [".git", ".svn", ".hg", ".jj"];
@@ -96,8 +97,9 @@ pub fn flatten_visible(root: &Path, expanded: &HashSet<PathBuf>, filter: &TreeFi
     out
 }
 
-/// Split `raw` bytes into LF text + encoding; Err(Binary) for NUL / invalid UTF-8.
-pub(crate) fn decode_text(raw: &[u8]) -> Result<(String, TextEncoding), ReadError> {
+/// Split `raw` bytes of `path` into LF text + encoding; Err(Binary) for NUL / invalid
+/// UTF-8. Compact `.json` comes back pretty-printed (see [`expand_json`]).
+pub(crate) fn decode_text(raw: &[u8], path: &Path) -> Result<(String, TextEncoding), ReadError> {
     let head = &raw[..raw.len().min(SNIFF)];
     if head.contains(&0) {
         return Err(ReadError::Binary);
@@ -113,12 +115,31 @@ pub(crate) fn decode_text(raw: &[u8]) -> Result<(String, TextEncoding), ReadErro
     let crlf = crlf_count > 0 && crlf_count * 2 >= lf_count;
     // Always stripped: a `\r` left in the buffer breaks indent, folds and comments.
     let text = if crlf_count > 0 { body.replace("\r\n", "\n") } else { body.to_string() };
-    Ok((text, TextEncoding { crlf, bom }))
+    let (text, json) = expand_json(path, text);
+    Ok((text, TextEncoding { crlf, bom, json }))
 }
 
-/// Re-spell LF `text` per `encoding` (normalising any CRLF a paste carried in).
+/// The text of `path` as the editor shows it: a compact `.json` file pretty-printed, with
+/// the style that compacts it back byte for byte; anything else unchanged.
+pub(crate) fn expand_json(path: &Path, text: String) -> (String, Option<JsonStyle>) {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+        return (text, None);
+    }
+    let text = if text.contains('\r') { text.replace("\r\n", "\n") } else { text };
+    match json::expand(&text) {
+        Some((pretty, style)) => (pretty, Some(style)),
+        None => (text, None),
+    }
+}
+
+/// Re-spell LF `text` per `encoding` (normalising any CRLF a paste carried in). Expanded
+/// JSON is compacted again; if an edit left it invalid it is written as shown.
 pub(crate) fn encode_text(text: &str, encoding: TextEncoding) -> String {
     let lf = if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text.to_string() };
+    let lf = match encoding.json.and_then(|style| json::compact(&lf, style)) {
+        Some(compact) => compact,
+        None => lf,
+    };
     let body = if encoding.crlf { lf.replace('\n', "\r\n") } else { lf };
     if encoding.bom { format!("\u{FEFF}{body}") } else { body }
 }
@@ -128,7 +149,8 @@ fn io_to_read_error(e: io::Error) -> ReadError {
 }
 
 /// Read as text: refuses binary (NUL in first 8 KiB / invalid UTF-8) and > MAX_FILE_BYTES;
-/// strips BOM, normalises CRLF → LF and reports both in `encoding`.
+/// strips BOM, normalises CRLF → LF, pretty-prints compact `.json`, and reports all three in
+/// `encoding`.
 pub fn read_text_file(path: &Path) -> Result<LoadedText, ReadError> {
     let meta = std::fs::metadata(path).map_err(io_to_read_error)?;
     if meta.is_dir() {
@@ -144,7 +166,7 @@ pub fn read_text_file(path: &Path) -> Result<LoadedText, ReadError> {
     if raw.len() as u64 > MAX_FILE_BYTES {
         return Err(ReadError::TooLarge(raw.len() as u64));
     }
-    let (text, encoding) = decode_text(&raw)?;
+    let (text, encoding) = decode_text(&raw, path)?;
     let mtime = meta.modified().ok().map(system_time_ms).unwrap_or(0);
     Ok(LoadedText { text, encoding, mtime })
 }
@@ -664,6 +686,25 @@ mod tests {
         assert_eq!(names(&flatten_visible(r, &expanded, &f2))[0], "node_modules/");
     }
 
+    /// A compact `.json` file is edited pretty-printed and saved compact again, in its own
+    /// separator style; the same bytes in another file type stay as they are.
+    #[test]
+    fn compact_json_reads_pretty_and_saves_compact() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("data.json");
+        fs::write(&p, "\u{FEFF}{\"a\": [1, 2], \"b\": {\"c\": \"x, y\"}}\r\n").unwrap();
+        let t = read_text_file(&p).unwrap();
+        assert_eq!(t.text, "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {\n    \"c\": \"x, y\"\n  }\n}\n");
+        assert!(t.encoding.json.is_some());
+        write_text_file(&p, &t.text.replace("2\n", "3\n"), t.encoding).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "\u{FEFF}{\"a\": [1, 3], \"b\": {\"c\": \"x, y\"}}\r\n");
+
+        let txt = d.path().join("data.txt");
+        fs::write(&txt, r#"{"a":[1,2]}"#).unwrap();
+        let t = read_text_file(&txt).unwrap();
+        assert_eq!((t.text.as_str(), t.encoding.json), (r#"{"a":[1,2]}"#, None));
+    }
+
     #[test]
     fn read_write_round_trip_encodings() {
         let d = tempfile::tempdir().unwrap();
@@ -671,7 +712,7 @@ mod tests {
         fs::write(&p, b"\xEF\xBB\xBFa\r\nb\r\n").unwrap();
         let t = read_text_file(&p).unwrap();
         assert_eq!(t.text, "a\nb\n");
-        assert_eq!(t.encoding, TextEncoding { crlf: true, bom: true });
+        assert_eq!(t.encoding, TextEncoding { crlf: true, bom: true, json: None });
         assert!(t.mtime > 0);
         let m = write_text_file(&p, "a\nb\nc", t.encoding).unwrap();
         assert!(m > 0);
@@ -681,9 +722,9 @@ mod tests {
         fs::write(&p, "a\nb\nc\r\nd\n").unwrap();
         let t = read_text_file(&p).unwrap();
         assert_eq!(t.text, "a\nb\nc\nd\n");
-        assert_eq!(t.encoding, TextEncoding { crlf: false, bom: false });
+        assert_eq!(t.encoding, TextEncoding { crlf: false, bom: false, json: None });
         // Pasted CRLF into an LF buffer is normalised; CRLF buffer never doubles CRs.
-        write_text_file(&p, "x\r\ny\n", TextEncoding { crlf: true, bom: false }).unwrap();
+        write_text_file(&p, "x\r\ny\n", TextEncoding { crlf: true, bom: false, json: None }).unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"x\r\ny\r\n");
     }
 

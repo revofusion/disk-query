@@ -788,6 +788,19 @@ pub struct TreeFilter {
 pub struct TextEncoding {
     pub crlf: bool,
     pub bom: bool,
+    /// Compact JSON shown pretty-printed (`core::json`): compacted again on save.
+    pub json: Option<JsonStyle>,
+}
+
+/// Separators of a compact JSON file, so saving re-spells it byte for byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JsonStyle {
+    /// `", "` rather than `","`.
+    pub comma_space: bool,
+    /// `": "` rather than `":"`.
+    pub colon_space: bool,
+    /// The file ends with a newline.
+    pub final_newline: bool,
 }
 
 /// Why `core::fs::read_text_file` refused a file. Refused files never get a buffer.

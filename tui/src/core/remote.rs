@@ -608,7 +608,7 @@ pub fn list_all_files(host: &str, root: &Path, cap: usize) -> Vec<String> {
     files
 }
 
-pub(crate) fn parse_read_output(stdout: &[u8]) -> Result<LoadedText, ReadError> {
+pub(crate) fn parse_read_output(stdout: &[u8], path: &Path) -> Result<LoadedText, ReadError> {
     let Some(nl) = stdout.iter().position(|&b| b == b'\n') else {
         return Err(ReadError::Io("malformed remote read header".into()));
     };
@@ -621,7 +621,7 @@ pub(crate) fn parse_read_output(stdout: &[u8]) -> Result<LoadedText, ReadError> 
     if body.len() as u64 > MAX_FILE_BYTES {
         return Err(ReadError::TooLarge(body.len() as u64));
     }
-    let (text, encoding) = decode_text(body)?;
+    let (text, encoding) = decode_text(body, path)?;
     Ok(LoadedText { text, encoding, mtime })
 }
 
@@ -655,7 +655,7 @@ pub(crate) fn parse_lxc_subvol_path(path: &Path) -> Option<(u32, String)> {
 }
 
 /// Read a remote text file (enforcing binary & `MAX_FILE_BYTES` guards, stripping BOM,
-/// normalizing CRLF → LF into `LoadedText`).
+/// normalizing CRLF → LF, pretty-printing compact `.json` into `LoadedText`).
 pub fn read_text_file(host: &str, path: &Path) -> Result<LoadedText, ReadError> {
     let qpath = sh_path(path);
     let max = MAX_FILE_BYTES;
@@ -692,7 +692,7 @@ pub fn read_text_file(host: &str, path: &Path) -> Result<LoadedText, ReadError> 
     );
     let out = run_ssh(host, &script, None).map_err(|e| ReadError::Io(e.to_string()))?;
     match out.status.code() {
-        Some(0) => parse_read_output(&out.stdout),
+        Some(0) => parse_read_output(&out.stdout, path),
         Some(44) => Err(ReadError::NotFound),
         Some(45) => Err(ReadError::Io(format!("is a directory: {}", path.display()))),
         Some(46) => {
@@ -1240,11 +1240,11 @@ mod tests {
         let no_dots = parse_list_dir_output(Path::new("/srv"), raw, false);
         assert_eq!(no_dots.len(), 2);
 
-        let loaded = parse_read_output(b"MTIME:1700000000000\n\xEF\xBB\xBFhello\r\nworld\r\n").unwrap();
+        let loaded = parse_read_output(b"MTIME:1700000000000\n\xEF\xBB\xBFhello\r\nworld\r\n", Path::new("a.txt")).unwrap();
         assert_eq!(loaded.text, "hello\nworld\n");
-        assert_eq!(loaded.encoding, TextEncoding { crlf: true, bom: true });
+        assert_eq!(loaded.encoding, TextEncoding { crlf: true, bom: true, json: None });
         assert_eq!(loaded.mtime, 1700000000000);
-        assert_eq!(parse_read_output(b"MTIME:1\nabc\0def"), Err(ReadError::Binary));
+        assert_eq!(parse_read_output(b"MTIME:1\nabc\0def", Path::new("a.txt")), Err(ReadError::Binary));
 
         let grep_out = "./src/lib.rs:10:fn hello_world() {}\n./src/lib.rs:20:let hello = 1;\n";
         let groups = parse_remote_grep_output(

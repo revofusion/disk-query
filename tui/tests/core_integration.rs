@@ -19,7 +19,7 @@ fn cli_and_fs_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let file = root.join("hello.rs");
-    dfs::write_text_file(&file, "fn main() {}\nlet x = 1;\n", TextEncoding { crlf: true, bom: true })
+    dfs::write_text_file(&file, "fn main() {}\nlet x = 1;\n", TextEncoding { crlf: true, bom: true, json: None })
         .unwrap();
 
     // Parse file:line:col argument
@@ -37,7 +37,7 @@ fn cli_and_fs_end_to_end() {
     // Read text file restores LF and detects CRLF + BOM
     let loaded = dfs::read_text_file(&file).unwrap();
     assert_eq!(loaded.text, "fn main() {}\nlet x = 1;\n");
-    assert_eq!(loaded.encoding, TextEncoding { crlf: true, bom: true });
+    assert_eq!(loaded.encoding, TextEncoding { crlf: true, bom: true, json: None });
 
     // Binary file guard
     let bin = root.join("image.bin");

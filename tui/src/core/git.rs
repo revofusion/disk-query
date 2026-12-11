@@ -638,7 +638,8 @@ pub fn line_marks(root: &Path, path: &Path, current_text: &str) -> Vec<GitLineMa
         return Vec::new();
     };
 
-    let head = head_text(root, path);
+    // Compare like with like: the buffer of a compact `.json` file is pretty-printed.
+    let head = head_text(root, path).map(|t| crate::core::fs::expand_json(path, t).0);
     let new_lines = split_lines_lf(current_text);
 
     let Some(old_text) = head else {
