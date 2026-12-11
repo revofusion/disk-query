@@ -1,6 +1,6 @@
 //! The editable document: lines, cursor, selection, undo/redo, folds.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use crate::editor::folds;
@@ -9,6 +9,7 @@ use crate::editor::textops::{
     byte_of, cell_column, char_at, char_len, class_of, first_non_blank, indent_of, is_blank,
     is_word_char, outdent_width, slice_chars,
 };
+use crate::editor::view::LayoutCache;
 use crate::types::{CursorPos, EditCommand, EditOutcome, FoldRange, Motion, Selection};
 
 /// Auto-closing pairs (druk `typing.ts`).
@@ -55,6 +56,9 @@ pub struct Document {
     /// Cached `(version, tab_size, has_foldable)` so `build_view` is strictly O(visible rows)
     /// even on large flat/unindented files.
     foldable_cache: Cell<Option<(u64, u8, bool)>>,
+    /// Wrap layouts of long lines, so redraws and cursor moves stay O(visible rows) on
+    /// multi-megabyte lines.
+    layout_cache: RefCell<LayoutCache>,
 }
 
 impl Default for Document {
@@ -79,6 +83,7 @@ impl Document {
             op: Vec::new(),
             tx_depth: 0,
             foldable_cache: Cell::new(None),
+            layout_cache: RefCell::default(),
         }
     }
 
@@ -297,29 +302,6 @@ impl Document {
         EditOutcome { text_changed: self.version != v0, cursor_moved: before != after }
     }
 
-    /// The word (`[A-Za-z0-9_$]+`) under/before the cursor and its char range.
-    pub fn word_at_cursor(&self) -> Option<(String, usize, usize)> {
-        let line = self.line(self.cursor.line);
-        let col = self.cursor.col;
-        let at = if char_at(line, col).is_some_and(is_word_char) {
-            col
-        } else if col > 0 && char_at(line, col - 1).is_some_and(is_word_char) {
-            col - 1
-        } else {
-            return None;
-        };
-        let chars: Vec<char> = line.chars().collect();
-        let mut s = at;
-        while s > 0 && is_word_char(chars[s - 1]) {
-            s -= 1;
-        }
-        let mut e = at + 1;
-        while e < chars.len() && is_word_char(chars[e]) {
-            e += 1;
-        }
-        Some((chars[s..e].iter().collect(), s, e))
-    }
-
     pub fn can_undo(&self) -> bool {
         self.history.can_undo()
     }
@@ -346,6 +328,11 @@ impl Document {
         let ans = folds::has_foldable(&self.lines, tab);
         self.foldable_cache.set(Some((self.version, tab, ans)));
         ans
+    }
+
+    /// Wrap layouts of long lines, owned by `view` (keyed there on version and geometry).
+    pub(crate) fn layout_cache(&self) -> &RefCell<LayoutCache> {
+        &self.layout_cache
     }
 
     /// Collapse the innermost foldable block containing the cursor line.

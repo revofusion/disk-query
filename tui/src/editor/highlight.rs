@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use regex::Regex;
 
+use crate::editor::textops::CharCols;
 use crate::types::{HighlightSpan, LanguageContribution, LanguageInfo, PatternRule, StyledLine};
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1226,41 +1227,6 @@ impl<'a> LineBuf<'a> {
 
     fn slice(&self, start: usize, end: usize) -> &'a str {
         &self.s[start..end]
-    }
-}
-
-/// Byte offset → char column within one line. Lexers convert offsets left to right, so each
-/// conversion counts only the chars between the previous offset and this one: a whole line
-/// costs O(len). Counting from the line start every time made a long non-ASCII line
-/// quadratic (a 12 MB one-line JSON froze the editor for minutes).
-struct CharCols<'a> {
-    s: &'a str,
-    ascii: bool,
-    byte: usize,
-    col: usize,
-}
-
-impl<'a> CharCols<'a> {
-    fn new(s: &'a str) -> Self {
-        CharCols { s, ascii: s.is_ascii(), byte: 0, col: 0 }
-    }
-
-    /// Char column of `byte`, clamped to the line and rounded down to a char boundary.
-    fn at(&mut self, byte: usize) -> usize {
-        let mut b = byte.min(self.s.len());
-        if self.ascii {
-            return b;
-        }
-        while !self.s.is_char_boundary(b) {
-            b -= 1;
-        }
-        if b >= self.byte {
-            self.col += self.s[self.byte..b].chars().count();
-        } else {
-            self.col -= self.s[b..self.byte].chars().count();
-        }
-        self.byte = b;
-        self.col
     }
 }
 
@@ -3481,7 +3447,11 @@ fn lex_c_style(line: &str, mut state: LexState, lang: CLang) -> (Vec<HighlightSp
         }
         if is_c_op(c) {
             let start = i;
-            while i < n && is_c_op(b[i]) && !(b[i] == b'/' && i + 1 < n && matches!(b[i + 1], b'/' | b'*')) {
+            // Stop before a comment opener; Zig has no `/* */`, so there `/*` is operators
+            // (stopping on it would never advance `i`).
+            let starts_comment =
+                |j: usize| b[j] == b'/' && j + 1 < n && (b[j + 1] == b'/' || (b[j + 1] == b'*' && lang != CLang::Zig));
+            while i < n && is_c_op(b[i]) && !starts_comment(i) {
                 i += 1;
             }
             buf.push(start, i, "operator");
@@ -4666,23 +4636,6 @@ mod tests {
     }
 
     #[test]
-    fn char_cols_match_counting_from_the_start() {
-        let s = "aé🚀b\"ü\"中文x";
-        let naive = |b: usize| {
-            let mut b = b.min(s.len());
-            while !s.is_char_boundary(b) {
-                b -= 1;
-            }
-            s[..b].chars().count()
-        };
-        let mut cols = CharCols::new(s);
-        // Forward, backward, mid-char and past-the-end offsets, in mixed order.
-        for b in [0, 1, 3, 2, 7, 4, 11, 30, 5, 0, 14, 9, s.len(), 6] {
-            assert_eq!(cols.at(b), naive(b), "byte {b}");
-        }
-    }
-
-    #[test]
     fn json_spans_on_a_non_ascii_line_land_on_char_columns() {
         let reg = LanguageRegistry::builtin();
         let lang = reg.by_name("json").unwrap();
@@ -4705,5 +4658,16 @@ mod tests {
         let spans = highlight(&reg, &lang, &line).lines.remove(0);
         assert!(spans.len() > 100_000);
         assert!(started.elapsed() < std::time::Duration::from_secs(3), "took {:?}", started.elapsed());
+    }
+
+    /// Zig has no block comments: `/*` is operators, and the lexer must move past it
+    /// (it used to spin forever there).
+    #[test]
+    fn zig_slash_star_is_operators() {
+        let reg = LanguageRegistry::builtin();
+        let lang = reg.by_name("zig").unwrap();
+        let src = "const q = a /*b;";
+        let toks = span_texts(src, &highlight(&reg, &lang, src).lines[0]);
+        assert!(toks.contains(&("/*", "operator".into())), "{toks:?}");
     }
 }

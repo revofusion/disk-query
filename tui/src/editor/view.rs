@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use unicode_width::UnicodeWidthChar;
 
 use crate::editor::folds;
-use crate::editor::textops::{char_len, is_blank, is_word_char, slice_chars};
+use crate::editor::textops::{CharCols, byte_of, char_len, is_blank, is_word_char};
 use crate::editor::{Document, Highlighted};
 use crate::types::{
     CardPart, CardTone, CursorPos, Decorations, EditorRow, EditorRowKind, EditorScroll, EditorView,
@@ -51,8 +52,8 @@ pub fn build_view(
     }
 
     // Find which wrap segment holds the caret.
-    let caret_segs = line_segments(doc.line(caret_logical), width, tab, wrap);
-    let caret_seg = segment_for_col(&caret_segs, caret.col);
+    let caret_layout = line_layout(doc, caret_logical, width, tab, wrap);
+    let caret_seg = caret_layout.segment_for_col(caret.col);
 
     // Adjust vertical scroll: explicit center_pending, or keep caret visible when focused
     // (unless detached via `scroll.free_scroll` from mouse-wheel / scrollbar dragging).
@@ -121,7 +122,9 @@ pub fn build_view(
 
     // Word under cursor for same-word highlights (only when focused with no selection).
     let active_word = if opts.focused && doc.selection().is_none() {
-        doc.word_at_cursor().filter(|(w, _, _)| w.chars().count() >= 2)
+        let layout =
+            if caret.line == caret_logical { caret_layout.clone() } else { line_layout(doc, caret.line, width, tab, wrap) };
+        word_around(doc.line(caret.line), &layout, caret.col).filter(|(w, _, _)| w.chars().count() >= 2)
     } else {
         None
     };
@@ -139,9 +142,11 @@ pub fn build_view(
         while rows.len() < height && vis_idx < vis_count {
             let logical = fmap.visible_to_logical(vis_idx);
             let line_text = doc.line(logical);
-            let line_char_len = char_len(line_text);
-            let segs = line_segments(line_text, width, tab, wrap);
-            let seg_count = segs.len();
+            let layout = line_layout(doc, logical, width, tab, wrap);
+            let line_char_len = layout.char_len();
+            let seg_count = layout.segs.len();
+            let first_seg = start_seg.min(seg_count - 1);
+            let end_seg = (first_seg + height - rows.len()).min(seg_count);
 
             let is_current = logical == caret_logical;
             let hidden = doc.hidden_under(logical);
@@ -167,25 +172,34 @@ pub fn build_view(
                 decorations,
             );
             let hl_line = highlights.and_then(|h| h.lines.get(logical)).map(Vec::as_slice).unwrap_or(&[]);
+            // Other occurrences of the word under the cursor, searched only in the rows shown.
+            let words: Vec<(usize, usize)> = match &active_word {
+                Some((word, w_start, w_end)) => word_occurrences(
+                    line_text,
+                    word,
+                    (layout.bytes[first_seg], layout.segs[first_seg].0),
+                    layout.bytes[end_seg],
+                )
+                .into_iter()
+                .filter(|&occ| !(logical == caret.line && occ == (*w_start, *w_end)))
+                .collect(),
+                None => Vec::new(),
+            };
 
-            for (seg_idx, &(s_col, e_col)) in segs.iter().enumerate().skip(start_seg) {
-                if rows.len() >= height {
-                    break;
-                }
+            for seg_idx in first_seg..end_seg {
+                let (s_col, e_col) = layout.segs[seg_idx];
                 let row_idx = rows.len();
-                let seg_text = slice_chars(line_text, s_col, e_col).to_string();
+                let seg_text = layout.text(line_text, seg_idx).to_string();
 
                 let spans = build_row_spans(
                     logical,
-                    line_text,
                     line_char_len,
                     s_col,
                     e_col,
                     hl_line,
                     decorations,
                     selection,
-                    active_word.as_ref(),
-                    caret,
+                    &words,
                 );
 
                 let selected_eol = seg_idx + 1 == seg_count
@@ -312,7 +326,7 @@ pub fn total_rows(doc: &Document, opts: &ViewOptions) -> usize {
     let mut sum = 0usize;
     for vis in 0..vis_count {
         let logical = fmap.visible_to_logical(vis);
-        sum += wrap_segment_count(doc.line(logical), width, tab);
+        sum += segment_count(doc, logical, width, tab);
     }
     sum
 }
@@ -483,91 +497,103 @@ fn cell_to_char_col(text: &str, target_cell: usize, tab: usize) -> usize {
     col
 }
 
-/// Compute char-index half-open segments `[start, end)` for `line`. Always >= 1 segment.
-fn line_segments(line: &str, width: usize, tab: usize, wrap: bool) -> Vec<(usize, usize)> {
-    let len = char_len(line);
-    if !wrap || width == 0 || len == 0 {
-        return vec![(0, len)];
-    }
-    if line.is_ascii() {
-        let bytes = line.as_bytes();
-        if bytes.len() <= width && !bytes.contains(&b'\t') {
-            return vec![(0, bytes.len())];
-        }
-        // Zero-Vec<char> ASCII byte-slice wrap pass.
-        let mut segs = Vec::with_capacity((bytes.len() / width) + 1);
-        let mut seg_start = 0usize;
-        while seg_start < bytes.len() {
-            let mut cells = 0usize;
-            let mut col = seg_start;
-            let mut last_break: Option<usize> = None;
-            while col < bytes.len() {
-                let b = bytes[col];
-                let w = ascii_byte_width(b, cells, tab);
-                if cells + w > width && col > seg_start {
-                    break;
-                }
-                cells += w;
-                col += 1;
-                if b == b' ' || b == b'\t' {
-                    last_break = Some(col);
-                }
-            }
-            if col < bytes.len()
-                && let Some(br) = last_break
-                && br > seg_start
-            {
-                col = br;
-            }
-            segs.push((seg_start, col));
-            seg_start = col;
-        }
-        if segs.is_empty() {
-            segs.push((0, 0));
-        }
-        return segs;
+/// Lines at least this long (bytes) keep their layout across frames (see [`LayoutCache`]):
+/// re-wrapping a multi-megabyte line several times per frame made every keystroke crawl.
+const CACHED_LAYOUT_BYTES: usize = 4096;
+/// Long-line layouts kept at once; the cache starts over when it would grow past this.
+const CACHED_LAYOUT_LINES: usize = 64;
+
+/// How one logical line breaks into visual rows.
+#[derive(Debug)]
+pub(crate) struct LineLayout {
+    /// Char-index half-open segments `[start, end)`: contiguous, covering the line, >= 1.
+    segs: Vec<(usize, usize)>,
+    /// Byte offset of each segment's start, then the line's byte length (`segs.len() + 1`).
+    bytes: Vec<usize>,
+}
+
+impl LineLayout {
+    fn char_len(&self) -> usize {
+        self.segs[self.segs.len() - 1].1
     }
 
-    let chars: Vec<char> = line.chars().collect();
-    let mut segs = Vec::new();
-    let mut seg_start = 0usize;
+    /// Text of segment `i`.
+    fn text<'a>(&self, line: &'a str, i: usize) -> &'a str {
+        &line[self.bytes[i]..self.bytes[i + 1]]
+    }
 
-    while seg_start < chars.len() {
-        let mut cells = 0usize;
-        let mut col = seg_start;
-        let mut last_break: Option<usize> = None;
+    /// Segment holding char `col` (the last one for `col` past the end).
+    fn segment_for_col(&self, col: usize) -> usize {
+        self.segs.partition_point(|&(_, e)| e <= col).min(self.segs.len() - 1)
+    }
 
-        while col < chars.len() {
-            let c = chars[col];
-            let w = char_display_width(c, cells, tab);
-            if cells + w > width && col > seg_start {
+    /// Byte offset of char `col` (clamped to the line end).
+    fn byte_of(&self, line: &str, col: usize) -> usize {
+        let i = self.segment_for_col(col);
+        self.bytes[i] + byte_of(self.text(line, i), col - self.segs[i].0)
+    }
+}
+
+/// Layouts of a document's long lines for one `(version, width, tab, wrap)`; lives in
+/// [`Document`] so cursor moves and redraws reuse them until the text or geometry changes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LayoutCache {
+    key: (u64, usize, usize, bool),
+    lines: HashMap<usize, Arc<LineLayout>>,
+}
+
+/// Layout of logical line `logical`; long lines are computed once per text version.
+fn line_layout(doc: &Document, logical: usize, width: usize, tab: usize, wrap: bool) -> Arc<LineLayout> {
+    let line = doc.line(logical);
+    if line.len() < CACHED_LAYOUT_BYTES {
+        return Arc::new(layout_line(line, width, tab, wrap));
+    }
+    let key = (doc.version(), width, tab, wrap);
+    let mut cache = doc.layout_cache().borrow_mut();
+    if cache.key != key || (cache.lines.len() >= CACHED_LAYOUT_LINES && !cache.lines.contains_key(&logical)) {
+        cache.key = key;
+        cache.lines.clear();
+    }
+    cache.lines.entry(logical).or_insert_with(|| Arc::new(layout_line(line, width, tab, wrap))).clone()
+}
+
+/// Wrap `line` into rows of at most `width` cells, breaking after whitespace when one
+/// occurs in the row. One row when not wrapping.
+fn layout_line(line: &str, width: usize, tab: usize, wrap: bool) -> LineLayout {
+    if !wrap || width == 0 || line.is_empty() {
+        return LineLayout { segs: vec![(0, char_len(line))], bytes: vec![0, line.len()] };
+    }
+    let mut segs = Vec::with_capacity(line.len() / width + 1);
+    let mut bytes = Vec::with_capacity(line.len() / width + 2);
+    // (byte, char) offsets of the current row's start.
+    let (mut sb, mut sc) = (0usize, 0usize);
+    while sb < line.len() {
+        let (mut b, mut c, mut cells) = (sb, sc, 0usize);
+        let mut last_break: Option<(usize, usize)> = None;
+        for ch in line[sb..].chars() {
+            let w = char_display_width(ch, cells, tab);
+            if cells + w > width && b > sb {
                 break;
             }
             cells += w;
-            col += 1;
-            if c == ' ' || c == '\t' {
-                last_break = Some(col);
+            b += ch.len_utf8();
+            c += 1;
+            if ch == ' ' || ch == '\t' {
+                last_break = Some((b, c));
             }
         }
-
-        if col < chars.len() {
-            // Prefer breaking right after whitespace if one occurred in this segment
-            // (and doesn't leave an empty segment).
-            if let Some(br) = last_break
-                && br > seg_start
-            {
-                col = br;
-            }
+        if b < line.len()
+            && let Some((bb, bc)) = last_break
+            && bb > sb
+        {
+            (b, c) = (bb, bc);
         }
-
-        segs.push((seg_start, col));
-        seg_start = col;
+        segs.push((sc, c));
+        bytes.push(sb);
+        (sb, sc) = (b, c);
     }
-
-    if segs.is_empty() {
-        segs.push((0, 0));
-    }
-    segs
+    bytes.push(line.len());
+    LineLayout { segs, bytes }
 }
 
 fn wrap_segment_count(line: &str, width: usize, tab: usize) -> usize {
@@ -609,7 +635,17 @@ fn wrap_segment_count(line: &str, width: usize, tab: usize) -> usize {
         }
         return count.max(1);
     }
-    line_segments(line, width, tab, true).len()
+    layout_line(line, width, tab, true).segs.len()
+}
+
+/// Visual rows of logical line `logical` when wrapping at `width`.
+fn segment_count(doc: &Document, logical: usize, width: usize, tab: usize) -> usize {
+    let line = doc.line(logical);
+    if line.len() >= CACHED_LAYOUT_BYTES {
+        line_layout(doc, logical, width, tab, true).segs.len()
+    } else {
+        wrap_segment_count(line, width, tab)
+    }
 }
 
 fn line_segment_count(
@@ -623,18 +659,7 @@ fn line_segment_count(
     if !wrap || width == 0 {
         return 1;
     }
-    let logical = fmap.visible_to_logical(vis);
-    wrap_segment_count(doc.line(logical), width, tab)
-}
-
-fn segment_for_col(segs: &[(usize, usize)], col: usize) -> usize {
-    for (idx, &(s, e)) in segs.iter().enumerate() {
-        if col < e || idx + 1 == segs.len() {
-            let _ = s;
-            return idx;
-        }
-    }
-    0
+    segment_count(doc, fmap.visible_to_logical(vis), width, tab)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -837,25 +862,24 @@ fn has_more_than_height_rows(
 #[allow(clippy::too_many_arguments)]
 fn build_row_spans(
     logical: usize,
-    line_text: &str,
     line_char_len: usize,
     seg_start: usize,
     seg_end: usize,
     hl_line: &[crate::types::HighlightSpan],
     decorations: &Decorations,
     selection: Option<(CursorPos, CursorPos)>,
-    active_word: Option<&(String, usize, usize)>,
-    caret: CursorPos,
+    words: &[(usize, usize)],
 ) -> Vec<StyledSpan> {
-    let mut spans = Vec::with_capacity(hl_line.len());
+    let mut spans = Vec::new();
     let clip = |s: usize, e: usize| -> Option<(usize, usize)> {
         let a = s.max(seg_start);
         let b = e.min(seg_end);
         (b > a).then(|| (a - seg_start, b - seg_start))
     };
 
-    // 1. Syntax highlights
-    for h in hl_line {
+    // 1. Syntax highlights (sorted and disjoint: visit only those reaching this row)
+    let first = hl_line.partition_point(|h| h.end <= seg_start);
+    for h in hl_line[first..].iter().take_while(|h| h.start < seg_end) {
         if let Some((a, b)) = clip(h.start, h.end) {
             spans.push(StyledSpan { start: a, end: b, style: SpanStyle::Syntax, group: Some(h.group.clone()) });
         }
@@ -879,14 +903,9 @@ fn build_row_spans(
     }
 
     // 3. Word highlight (other occurrences of the word under the cursor)
-    if let Some((word, w_start, w_end)) = active_word {
-        for (occ_s, occ_e) in find_whole_word_occurrences(line_text, word) {
-            if logical == caret.line && occ_s == *w_start && occ_e == *w_end {
-                continue;
-            }
-            if let Some((a, b)) = clip(occ_s, occ_e) {
-                spans.push(StyledSpan { start: a, end: b, style: SpanStyle::WordHighlight, group: None });
-            }
+    for &(occ_s, occ_e) in words {
+        if let Some((a, b)) = clip(occ_s, occ_e) {
+            spans.push(StyledSpan { start: a, end: b, style: SpanStyle::WordHighlight, group: None });
         }
     }
 
@@ -940,47 +959,73 @@ fn build_row_spans(
     spans
 }
 
-fn find_whole_word_occurrences(line: &str, word: &str) -> Vec<(usize, usize)> {
+/// Words longer than this (chars) get no same-word highlight: finding them would cost
+/// O(word) per frame, and a multi-megabyte hex blob is one "word".
+const MAX_HIGHLIGHT_WORD: usize = 256;
+
+/// The word at char `col` of `line`, else the one ending just before it:
+/// `(word, start, end)` in chars. Costs O(word), never O(line).
+fn word_around(line: &str, layout: &LineLayout, col: usize) -> Option<(String, usize, usize)> {
+    if col > layout.char_len() {
+        return None;
+    }
+    let b = layout.byte_of(line, col);
+    let at = if line[b..].chars().next().is_some_and(is_word_char) {
+        (b, col)
+    } else {
+        let prev = line[..b].chars().next_back().filter(|&c| is_word_char(c))?;
+        (b - prev.len_utf8(), col - 1)
+    };
+    let mut start = at;
+    for ch in line[..at.0].chars().rev().take_while(|&c| is_word_char(c)) {
+        start = (start.0 - ch.len_utf8(), start.1 - 1);
+        if at.1 - start.1 > MAX_HIGHLIGHT_WORD {
+            return None;
+        }
+    }
+    let mut end = at;
+    for ch in line[at.0..].chars().take_while(|&c| is_word_char(c)) {
+        end = (end.0 + ch.len_utf8(), end.1 + 1);
+        if end.1 - start.1 > MAX_HIGHLIGHT_WORD {
+            return None;
+        }
+    }
+    Some((line[start.0..end.0].to_string(), start.1, end.1))
+}
+
+/// Whole-word occurrences of `word` (char ranges) overlapping bytes `[from.0, to)` of
+/// `line`, where `from` is a char boundary as `(byte, char)`. Scans only that window.
+fn word_occurrences(line: &str, word: &str, from: (usize, usize), to: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    if word.is_empty() || word.len() > line.len() || !line.contains(word) {
+    if word.is_empty() {
         return out;
     }
-    if line.is_ascii() && word.is_ascii() {
-        let b = line.as_bytes();
-        let wlen = word.len();
-        let is_ascii_word = |ch: u8| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$';
-        let mut search_from = 0usize;
-        while let Some(rel) = line[search_from..].find(word) {
-            let i = search_from + rel;
-            let before_ok = i == 0 || !is_ascii_word(b[i - 1]);
-            let after_ok = i + wlen == b.len() || !is_ascii_word(b[i + wlen]);
-            if before_ok && after_ok {
-                out.push((i, i + wlen));
-                search_from = i + wlen;
-            } else {
-                search_from = i + 1;
-            }
+    // Widen by the word length so occurrences straddling the window edges are found.
+    let mut lo = from.0.saturating_sub(word.len());
+    while !line.is_char_boundary(lo) {
+        lo -= 1;
+    }
+    let mut hi = (to + word.len()).min(line.len());
+    while !line.is_char_boundary(hi) {
+        hi += 1;
+    }
+    let window = &line[lo..hi];
+    let base = from.1 - char_len(&line[lo..from.0]);
+    let wlen = char_len(word);
+    let mut cols = CharCols::new(window);
+    let mut at = 0;
+    while let Some(rel) = window[at..].find(word) {
+        let s = at + rel;
+        let e = s + word.len();
+        let before_ok = !line[..lo + s].chars().next_back().is_some_and(is_word_char);
+        let after_ok = !line[lo + e..].chars().next().is_some_and(is_word_char);
+        if before_ok && after_ok {
+            let c = base + cols.at(s);
+            out.push((c, c + wlen));
+            at = e;
+        } else {
+            at = s + window[s..].chars().next().map_or(1, char::len_utf8);
         }
-        return out;
-    }
-    let chars: Vec<char> = line.chars().collect();
-    let wchars: Vec<char> = word.chars().collect();
-    let wlen = wchars.len();
-    if wlen > chars.len() {
-        return out;
-    }
-    let mut i = 0;
-    while i + wlen <= chars.len() {
-        if chars[i..i + wlen] == wchars[..] {
-            let before_ok = i == 0 || !is_word_char(chars[i - 1]);
-            let after_ok = i + wlen == chars.len() || !is_word_char(chars[i + wlen]);
-            if before_ok && after_ok {
-                out.push((i, i + wlen));
-                i += wlen;
-                continue;
-            }
-        }
-        i += 1;
     }
     out
 }
@@ -1205,8 +1250,9 @@ fn wrap_card_lines(text: &str, width: usize) -> Vec<String> {
             out.push(String::new());
             continue;
         }
-        for (s, e) in line_segments(raw, width, 2, true) {
-            out.push(slice_chars(raw, s, e).to_string());
+        let layout = layout_line(raw, width, 2, true);
+        for i in 0..layout.segs.len() {
+            out.push(layout.text(raw, i).to_string());
         }
     }
     if out.is_empty() {
@@ -1482,5 +1528,94 @@ mod tests {
         assert_eq!(screen_to_pos(&view, 0, 4), Some(CursorPos::new(0, 2)));
         assert_eq!(screen_to_pos(&view, 0, 6), Some(CursorPos::new(0, 3)));
         assert_eq!(screen_to_pos(&view, 0, 9), Some(CursorPos::new(0, 4)));
+    }
+
+    fn json_line(records: usize) -> String {
+        format!("[{}]", r#"{"ключ": 12345, "title": "Grüße", "ok": true}, "#.repeat(records))
+    }
+
+    fn char_col(s: &str, byte: usize) -> usize {
+        s[..byte].chars().count()
+    }
+
+    #[test]
+    fn word_under_the_caret() {
+        let line = "  hello_world foo";
+        let layout = layout_line(line, 6, 2, true);
+        assert_eq!(word_around(line, &layout, 13), Some(("hello_world".into(), 2, 13)));
+        assert_eq!(word_around(line, &layout, 5), Some(("hello_world".into(), 2, 13)));
+        assert_eq!(word_around(line, &layout, 1), None);
+        let wide = "ab é_x";
+        assert_eq!(word_around(wide, &layout_line(wide, 3, 2, true), 4), Some(("é_x".into(), 3, 6)));
+    }
+
+    /// A long non-ASCII line with the caret deep inside: each row shows its own slice of
+    /// the line, and its syntax and same-word spans cover the same text as on the line.
+    #[test]
+    fn long_line_rows_and_spans_match_the_line() {
+        let line = json_line(400);
+        assert!(line.len() > CACHED_LAYOUT_BYTES);
+        let reg = LanguageRegistry::builtin();
+        let hl = highlight(&reg, &reg.by_name("json").unwrap(), &line);
+        let mut doc = Document::new(&line);
+        let caret = char_col(&line, line.rfind("title").unwrap() + 2);
+        doc.apply(EditCommand::SetCursor { pos: CursorPos::new(0, caret), extend: false });
+        let mut scroll = EditorScroll::default();
+        let o = opts(37, 12, true);
+        let view = build_view(Path::new("a.json"), &doc, Some(&hl), &Decorations::default(), &o, &mut scroll);
+        assert!(view.cursor.is_some());
+        assert!(view.rows[0].col_offset > 10_000);
+        let chars: Vec<char> = line.chars().collect();
+        let mut words = 0;
+        for row in view.rows.iter().filter(|r| r.kind == EditorRowKind::Text) {
+            let (from, to) = (row.col_offset, row.col_offset + row.text.chars().count());
+            assert_eq!(row.text, chars[from..to].iter().collect::<String>());
+            let mut syntax = 0;
+            for sp in &row.spans {
+                let text: String = chars[from + sp.start..from + sp.end].iter().collect();
+                match sp.style {
+                    SpanStyle::WordHighlight => {
+                        assert_eq!(text, "title");
+                        words += 1;
+                    }
+                    SpanStyle::Syntax => {
+                        syntax += 1;
+                        let src = hl.lines[0].iter().find(|h| h.start <= from + sp.start && from + sp.start < h.end);
+                        let src = src.expect("syntax span comes from the line's highlight");
+                        assert_eq!(Some(&src.group), sp.group.as_ref());
+                        assert!(from + sp.end <= src.end);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(syntax, hl.lines[0].iter().filter(|h| h.start < to && h.end > from).count());
+        }
+        assert!(words >= 2, "{words} same-word highlights");
+    }
+
+    /// Redrawing a multi-megabyte line costs O(rows shown), not O(line): the wrap layout
+    /// is reused across frames and only the visible text is scanned.
+    #[test]
+    fn redraws_on_a_huge_line_stay_fast() {
+        let line = json_line(40_000);
+        let reg = LanguageRegistry::builtin();
+        let hl = highlight(&reg, &reg.by_name("json").unwrap(), &line);
+        let mut doc = Document::new(&line);
+        let o = opts(80, 40, true);
+        let deco = Decorations::default();
+        let mut scroll = EditorScroll::default();
+        let near_end = char_col(&line, line.rfind("title").unwrap());
+        doc.apply(EditCommand::SetCursor { pos: CursorPos::new(0, near_end), extend: false });
+        build_view(Path::new("a.json"), &doc, Some(&hl), &deco, &o, &mut scroll);
+        let mut spent = std::time::Duration::ZERO;
+        for i in 0..30 {
+            let pos = CursorPos::new(0, near_end - i * 49);
+            doc.apply(EditCommand::SetCursor { pos, extend: false });
+            let started = std::time::Instant::now();
+            let view = build_view(Path::new("a.json"), &doc, Some(&hl), &deco, &o, &mut scroll);
+            spent += started.elapsed();
+            assert!(view.cursor.is_some());
+        }
+        assert!(spent < std::time::Duration::from_millis(500), "30 frames took {spent:?}");
     }
 }

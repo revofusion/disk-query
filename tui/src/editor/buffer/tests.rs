@@ -101,7 +101,7 @@ fn line_operations_comment_indent_move_dup_delete() {
 }
 
 #[test]
-fn motions_selection_and_word_at_cursor() {
+fn motions_and_selection() {
     let mut d = Document::new("  hello_world foo\nsecond");
     d.apply(EditCommand::Move { motion: Motion::LineStart, extend: false });
     assert_eq!(d.cursor(), CursorPos::new(0, 2));
@@ -109,7 +109,6 @@ fn motions_selection_and_word_at_cursor() {
     assert_eq!(d.cursor(), CursorPos::new(0, 0));
     d.apply(EditCommand::Move { motion: Motion::WordRight, extend: false });
     assert_eq!(d.cursor(), CursorPos::new(0, 13));
-    assert_eq!(d.word_at_cursor(), Some(("hello_world".into(), 2, 13)));
     d.apply(EditCommand::SelectWord);
     assert_eq!(d.selected_text().as_deref(), Some("hello_world"));
     d.apply(EditCommand::SelectAll);
