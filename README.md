@@ -4,7 +4,7 @@ Fast full-disk & Git file tree indexer with instant queries, fuzzy search, conte
 
 ![dq tree, dq top and dq find on a home directory](docs/images/dq-cli.png)
 
-![dq tui: file explorer and syntax-highlighted editor](docs/images/dq-tui.png)
+![dq tui: explorer sorted by dq-indexed folder sizes next to the editor](docs/images/dq-tui.png)
 
 ![dq tui diffs: side-by-side review of uncommitted changes](docs/images/dq-tui-diffs.png)
 
