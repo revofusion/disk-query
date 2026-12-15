@@ -8,28 +8,33 @@ Fast full-disk & Git file tree indexer with instant queries, fuzzy search, conte
 
 ![dq tui diffs: side-by-side review of uncommitted changes](docs/images/dq-tui-diffs.png)
 
-<sub>Screenshots use a mock home directory and project.</sub>
-
 ## Features
 
-- **Fast full-disk & Git scanning**
-  - Scans millions of files across **macOS** (`getattrlistbulk` + `openat`), **Linux** (`io_uring` + `getdents64` + `statx`), and **Windows** (direct raw **NTFS `$MFT`** reader when elevated for WizTree-class speed + parallel `NtQueryDirectoryFile` / `NtCreateFile` for non-admin & subdirectory scans) in seconds, saving a persistent mmap index for sub-millisecond queries.
-  - **Smart non-overlapping indexes:** scanning a subfolder inside an already-indexed tree surgically refreshes just that folder in place (never overwriting your full-disk scan); scanning a broader parent cleanly replaces narrower indexes; external drives and `--git` repo scans stay isolated, and queries automatically pick the right index.
-  - **Git-aware mode (`dq scan --git`):** indexes repositories directly from Git metadata while respecting `.gitignore` rules (including nested `.gitignore` files), with `--tracked-only` for millisecond repo snapshots.
-  - **Private & macOS TCC folders excluded by default:** skips sensitive directories (`.ssh`, `.gnupg`, `.aws`, `.kube`, `Keychains`, `1Password`, `Bitwarden`, `Messages`, `Mail`, `Cookies`) and macOS TCC-protected folders (`~/Desktop`, `~/Documents`, `~/Downloads`, `~/Music`, `~/Pictures`, `~/Movies`, `~/Library/{Calendars,Contacts,Reminders,Safari,...}`) before entering them so private filenames never enter the index and background watchers never trigger macOS permission popups (explicit `dq scan ~/Downloads` still works, or opt in globally with `--include-private`; also loads `~/.config/dq/ignore`).
-- **Instant search & Git status**
-  - **Fuzzy file search (`dq fuzzy`):** typo-tolerant, path-aware fuzzy matching across millions of files in milliseconds.
-  - **Substring search (`dq find`):** fast filename filtering with size thresholds and file/directory filters.
-  - **Indexed content grep (`dq grep-index` / `dq grep`):** compact content index (~4–5% of source size) for millisecond codebase search.
-  - **Fast Git status (`dq git-status`):** parallel modified, deleted, and untracked file detection for large repositories.
-- **Disk usage & server-ops analytics** (all support `--json` for scripts & monitoring)
-  - **Top space hogs & trees (`dq top` / `dq tree`):** instant breakdown of largest files and folders at any path.
-  - **Growth & shrink diffs (`dq diff`, `dq diff --since 24h`, `dq diff --since 7d`):** pinpoint which folders grew or shrank since the last scan or over rolling history snapshots (`dq history`).
-  - **Recent writes (`dq recent --since 24h` / `7d`):** find folders with the most newly written data even without prior snapshots.
-  - **Stale cache detection (`dq stale --days 7`):** surface the largest untouched folders without duplicate nested-folder noise.
-  - **True reclaimable space (`dq reclaim`):** calculates how much disk space deleting a folder will actually free — accounting for hardlinks shared outside the folder, APFS CoW clones, Btrfs/XFS reflinks, and active ZFS snapshots.
-- **Always-live by default (`dq scan` auto-starts the watcher)**
-  - Running `dq scan ~` automatically installs and starts a lightweight background watcher (`launchd` on macOS / `systemd` on Linux) so your index stays continuously live via native filesystem change tracking with rolling history snapshots — pass `--no-watch` for a one-shot scan, or manage watchers with `dq service status` / `dq service uninstall`.
+**Scanning**
+- Native fast paths per OS: `getattrlistbulk` on macOS, `io_uring` + `statx` on Linux, the raw NTFS `$MFT` on Windows (when elevated). The result is a persistent mmap index answering queries in under a millisecond.
+- Indexes stay non-overlapping: rescanning a subfolder refreshes it in place, scanning a parent replaces the narrower indexes, and queries pick the covering index automatically.
+- `dq scan --git` indexes a repository from Git metadata and respects nested `.gitignore` files; `--tracked-only` snapshots tracked files in milliseconds.
+- Private folders (`.ssh`, `.gnupg`, `.aws`, keychains, password managers, Mail, Messages) and macOS TCC-protected folders are skipped by default, so their names never enter the index and watchers never trigger permission prompts. Scan one explicitly or pass `--include-private`; extra ignores go in `~/.config/dq/ignore`.
+
+**Search**
+- `dq find`: substring search over names, with size and file/folder filters.
+- `dq fuzzy`: typo-tolerant, path-aware fuzzy file search.
+- `dq grep-index` + `dq grep`: content search through a trigram index about 5% of the source size.
+- `dq git-status`: parallel modified, deleted and untracked detection for large repositories.
+
+**Disk usage** (every command has `--json`)
+- `dq top` / `dq tree`: largest files and folders under any path.
+- `dq diff`: what grew or shrank since the last scan, or over the last `24h` / `7d` from rolling snapshots (`dq history`).
+- `dq recent`: folders with the most new writes, with no snapshots needed.
+- `dq stale`: the largest folders untouched for N days.
+- `dq reclaim`: the space deleting a folder would actually free, accounting for hardlinks, APFS clones, Btrfs/XFS reflinks and ZFS snapshots.
+
+**Always live**
+- `dq scan` installs a background watcher (launchd on macOS, systemd on Linux) that keeps the index current from filesystem events and records history snapshots. Use `--no-watch` for a one-shot scan; manage watchers with `dq service`.
+
+**Also built in**
+- `dq tui`: a terminal code editor whose explorer shows dq folder sizes, with Git diffs, search and LSP ([below](#terminal-code-editor-dq-tui)).
+- `dq sync`: low-bandwidth bidirectional folder sync over SSH, one-shot or live.
 
 ## Install
 
