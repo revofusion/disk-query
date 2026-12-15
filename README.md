@@ -2,6 +2,14 @@
 
 Fast full-disk & Git file tree indexer with instant queries, fuzzy search, content grep, snapshot growth diffs, and live incremental updates.
 
+![dq tree, dq top and dq find on a home directory](docs/images/dq-cli.png)
+
+![dq tui: file explorer and syntax-highlighted editor](docs/images/dq-tui.png)
+
+![dq tui diffs: side-by-side review of uncommitted changes](docs/images/dq-tui-diffs.png)
+
+<sub>Screenshots use a mock home directory and project.</sub>
+
 ## Features
 
 - **Fast full-disk & Git scanning**
