@@ -1,10 +1,8 @@
 use std::fs;
-use std::path::Path;
-#[cfg(not(windows))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::platform::canonicalize_clean;
+use crate::platform::{canonicalize_clean, homebrew_keg};
 use crate::store::{cache_dir, index_filename_for_root, plan_disk_scan, ScanPlan};
 
 #[cfg(target_os = "macos")]
@@ -76,7 +74,7 @@ pub fn install_service(
     zfs_dataset: Option<&str>,
 ) -> Result<String, String> {
     let canonical_root = canonicalize_clean(root);
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate dq binary: {e}"))?;
+    let exe = service_exe()?;
 
     let index_path = match explicit_index {
         Some(p) => p.to_path_buf(),
@@ -98,8 +96,18 @@ pub fn ensure_watcher_for_index(
     index_path: &Path,
     interval_secs: u64,
 ) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate dq binary: {e}"))?;
+    let exe = service_exe()?;
     install_service_for_exact(canonical_root, index_path, &exe, interval_secs, None)
+}
+
+/// Binary the watcher service runs. A Homebrew-installed dq uses the formula's `opt` link, so the
+/// service keeps working after `brew upgrade` removes the versioned keg it was started from.
+fn service_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate dq binary: {e}"))?;
+    Ok(match homebrew_keg(&exe) {
+        Some((_, opt)) if opt.exists() => opt,
+        _ => exe,
+    })
 }
 
 fn install_service_for_exact(

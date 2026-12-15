@@ -25,6 +25,14 @@ Fast full-disk & Git file tree indexer with instant queries, fuzzy search, conte
 
 ## Install
 
+### Homebrew (macOS & Linux)
+
+```bash
+brew install revofusion/tap/disk-query
+```
+
+Installs `dq` from the prebuilt release binaries. Update it with `brew upgrade disk-query`; `dq update` defers to Homebrew for a Homebrew install.
+
 ### Quick install (no Rust required)
 
 **macOS & Linux:**

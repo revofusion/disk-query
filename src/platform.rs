@@ -57,6 +57,21 @@ pub fn canonicalize_clean(path: &Path) -> PathBuf {
     raw
 }
 
+/// Homebrew formula whose keg holds `exe` (`<prefix>/Cellar/<formula>/<version>/bin/dq`), with
+/// the version-independent `<prefix>/opt/<formula>/bin/dq` link that survives `brew upgrade`.
+pub fn homebrew_keg(exe: &Path) -> Option<(String, PathBuf)> {
+    let exe = exe.canonicalize().ok()?;
+    let bin = exe.parent()?;
+    let formula_dir = bin.parent()?.parent()?;
+    let cellar = formula_dir.parent()?;
+    if bin.file_name()? != "bin" || cellar.file_name()? != "Cellar" {
+        return None;
+    }
+    let formula = formula_dir.file_name()?.to_string_lossy().into_owned();
+    let opt = cellar.parent()?.join("opt").join(&formula).join("bin").join(exe.file_name()?);
+    Some((formula, opt))
+}
+
 /// User home directory across macOS, Linux, and Windows.
 pub fn home_dir() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("HOME") {

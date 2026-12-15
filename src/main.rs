@@ -18,7 +18,7 @@ use dq::format::{format_bytes, parse_size, prev_path_for};
 use dq::fuzzy::fuzzy_search;
 use dq::git::{git_status, scan_git_tree};
 use dq::index::MmapIndex;
-use dq::platform::{bytes_to_os_string, canonicalize_clean, home_dir, stderr_is_tty};
+use dq::platform::{bytes_to_os_string, canonicalize_clean, home_dir, homebrew_keg, stderr_is_tty};
 use dq::scanner::{scan_tree, set_current_thread_background, ScanOptions, ScanProgress};
 use dq::service::{
     ensure_watcher_for_index, install_service, service_status, uninstall_service,
@@ -2692,6 +2692,11 @@ fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
 
 fn run_self_update(requested_version: Option<&str>, check_only: bool, force: bool) -> Result<(), String> {
     let current = env!("CARGO_PKG_VERSION");
+    // Replacing a Homebrew keg's binary would leave Homebrew tracking a version it didn't install.
+    let homebrew = std::env::current_exe().ok().and_then(|exe| homebrew_keg(&exe)).map(|(formula, _)| formula);
+    if let (Some(formula), false) = (&homebrew, check_only) {
+        return Err(format!("dq is managed by Homebrew; update it with `brew upgrade {formula}`"));
+    }
     let (target, ext) = release_target_triple()?;
 
     let tag = match requested_version {
@@ -2720,7 +2725,10 @@ fn run_self_update(requested_version: Option<&str>, check_only: bool, force: boo
             }
         } else {
             println!("Update available: dq v{current} -> {tag}");
-            println!("Run `dq update` to install.");
+            match &homebrew {
+                Some(formula) => println!("Run `brew upgrade {formula}` to install."),
+                None => println!("Run `dq update` to install."),
+            }
         }
         return Ok(());
     }
