@@ -166,7 +166,7 @@ pub fn update_instructions() -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     let (how, command) = match detect_install(&exe, &home) {
         Install::Cargo => ("Installed with cargo.", "cargo install --locked --force dq-tui"),
-        Install::Brew => ("Installed with Homebrew.", "brew upgrade dq-tui"),
+        Install::Brew => ("Installed with Homebrew.", "brew upgrade disk-query"),
         Install::Script => ("Installed by the install script.", "curl -fsSL https://raw.githubusercontent.com/revofusion/disk-query/main/install.sh | sh"),
         Install::Other => (
             "Installed from a release or a local build.",
